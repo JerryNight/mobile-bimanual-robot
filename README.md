@@ -32,9 +32,8 @@ python3 tools/grasp_demo.py            # 头部相机检测 -> MoveIt 规划 -> 
 ```
 
 ```bash
-# 工位 B（厨房台面）：双臂端托盘（MoveIt 规划 + 笛卡尔同步）
-ros2 launch bimanual_moveit_config moveit_gazebo.launch.py \
-    gui:=false rviz:=false station:=b spawn_x:=3.25 spawn_y:=-1.35 spawn_yaw:=0.0
+# 工位 B（厨房台面，托盘在这里）：station:=b 会把机器人放到厨房台面前
+ros2 launch bimanual_moveit_config moveit_gazebo.launch.py gui:=false rviz:=false station:=b
 python3 tools/tray_demo.py
 ```
 

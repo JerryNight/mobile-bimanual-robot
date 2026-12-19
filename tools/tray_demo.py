@@ -27,12 +27,16 @@
     - 两条轨迹**同时下发**
   这样任意时刻两只手的进度一样，托盘两个把手被同步抬起，不会别着劲。
 
-用法（工位 B 启动仿真）
-----------------------
-  ros2 launch bimanual_moveit_config moveit_gazebo.launch.py \
-      station:=b spawn_x:=3.25 spawn_y:=-1.35 spawn_yaw:=0.0
+用法（工位 B 启动仿真，station:=b 会把机器人放到厨房台面前）
+------------------------------------------------------------
+  ros2 launch bimanual_moveit_config moveit_gazebo.launch.py station:=b
   python3 tools/tray_demo.py
   python3 tools/tray_demo.py --dry-run     # 只做 IK
+  python3 tools/tray_demo.py --trace       # 打印机器人/托盘位姿 + 录实际关节状态查碰撞
+
+注意：抓取点是**场景真值**（托盘在 base_link 下 (0.72, ±0.13, 0.59)），
+这个脚本**没有用相机看托盘**。托盘一旦被蹭偏几厘米，抓取就会落空——
+脚本会在 STEP HOLD 打印 `tray z: a -> b`，抬不起来会直接提示。
 """
 
 import argparse
