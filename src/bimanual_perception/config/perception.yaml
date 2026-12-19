@@ -1,0 +1,19 @@
+yolo_seg_detector:
+  ros__parameters:
+    # 训练好的 ONNX 模型路径（launch 里默认指向 datasets/.../best.onnx）
+    model_path: ''
+    class_names: [red_cube, blue_cube, green_cylinder, can]
+    confidence_threshold: 0.5
+    iou_threshold: 0.5
+    mask_threshold: 0.5
+    max_detections: 20
+    input_size: 480   # 训练/导出时的 imgsz
+    num_threads: 4
+    publish_overlay: true
+    # 三维定位输出的坐标系（机器人移动时也能用：TF 按图像时间戳查）
+    target_frame: base_link
+    image_topic: /head_camera/image
+    depth_topic: /head_camera/depth_image
+    info_topic: /head_camera/camera_info
+    sync_slop: 0.1
+    min_mask_pixels: 30
