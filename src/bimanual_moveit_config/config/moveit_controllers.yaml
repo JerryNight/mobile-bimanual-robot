@@ -1,0 +1,56 @@
+# MoveIt 控制器映射。
+#
+# MoveIt 通过 moveit_simple_controller_manager 找到我们 ros2_control 里那 4 个
+# joint_trajectory_controller（名字与 bimanual_description/config/controllers.yaml 一致）：
+#   left_arm_controller     -> /left_arm_controller/follow_joint_trajectory
+#   right_arm_controller    -> /right_arm_controller/follow_joint_trajectory
+#   left_gripper_controller -> /left_gripper_controller/follow_joint_trajectory
+#   right_gripper_controller-> /right_gripper_controller/follow_joint_trajectory
+moveit_controller_manager: moveit_simple_controller_manager/MoveItSimpleControllerManager
+
+moveit_simple_controller_manager:
+  controller_names:
+    - left_arm_controller
+    - right_arm_controller
+    - left_gripper_controller
+    - right_gripper_controller
+
+  left_arm_controller:
+    type: FollowJointTrajectory
+    action_ns: follow_joint_trajectory
+    default: true
+    joints:
+      - left_shoulder_pan_joint
+      - left_shoulder_lift_joint
+      - left_elbow_joint
+      - left_wrist_1_joint
+      - left_wrist_2_joint
+      - left_wrist_3_joint
+
+  right_arm_controller:
+    type: FollowJointTrajectory
+    action_ns: follow_joint_trajectory
+    default: true
+    joints:
+      - right_shoulder_pan_joint
+      - right_shoulder_lift_joint
+      - right_elbow_joint
+      - right_wrist_1_joint
+      - right_wrist_2_joint
+      - right_wrist_3_joint
+
+  left_gripper_controller:
+    type: FollowJointTrajectory
+    action_ns: follow_joint_trajectory
+    default: true
+    joints:
+      - left_gripper_left_finger_joint
+      - left_gripper_right_finger_joint
+
+  right_gripper_controller:
+    type: FollowJointTrajectory
+    action_ns: follow_joint_trajectory
+    default: true
+    joints:
+      - right_gripper_left_finger_joint
+      - right_gripper_right_finger_joint

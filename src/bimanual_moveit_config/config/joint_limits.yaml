@@ -1,0 +1,28 @@
+# joint_limits.yaml —— MoveIt 用的关节速度/加速度上限。
+#
+# 注意：Setup Assistant 生成的版本把 has_acceleration_limits 设成了 false，
+# 规划时 AddTimeOptimalParameterization 会报
+#   "No acceleration limit was defined for joint ..." 并让规划失败，
+# 所以这里必须把加速度上限打开并给值。
+
+default_velocity_scaling_factor: 0.1
+default_acceleration_scaling_factor: 0.1
+
+joint_limits:
+  left_shoulder_pan_joint:   {has_velocity_limits: true, max_velocity: 3.14159, has_acceleration_limits: true, max_acceleration: 3.14159}
+  left_shoulder_lift_joint:  {has_velocity_limits: true, max_velocity: 3.14159, has_acceleration_limits: true, max_acceleration: 3.14159}
+  left_elbow_joint:          {has_velocity_limits: true, max_velocity: 3.14159, has_acceleration_limits: true, max_acceleration: 3.14159}
+  left_wrist_1_joint:        {has_velocity_limits: true, max_velocity: 3.14159, has_acceleration_limits: true, max_acceleration: 3.14159}
+  left_wrist_2_joint:        {has_velocity_limits: true, max_velocity: 3.14159, has_acceleration_limits: true, max_acceleration: 3.14159}
+  left_wrist_3_joint:        {has_velocity_limits: true, max_velocity: 3.14159, has_acceleration_limits: true, max_acceleration: 3.14159}
+  right_shoulder_pan_joint:  {has_velocity_limits: true, max_velocity: 3.14159, has_acceleration_limits: true, max_acceleration: 3.14159}
+  right_shoulder_lift_joint: {has_velocity_limits: true, max_velocity: 3.14159, has_acceleration_limits: true, max_acceleration: 3.14159}
+  right_elbow_joint:         {has_velocity_limits: true, max_velocity: 3.14159, has_acceleration_limits: true, max_acceleration: 3.14159}
+  right_wrist_1_joint:       {has_velocity_limits: true, max_velocity: 3.14159, has_acceleration_limits: true, max_acceleration: 3.14159}
+  right_wrist_2_joint:       {has_velocity_limits: true, max_velocity: 3.14159, has_acceleration_limits: true, max_acceleration: 3.14159}
+  right_wrist_3_joint:       {has_velocity_limits: true, max_velocity: 3.14159, has_acceleration_limits: true, max_acceleration: 3.14159}
+
+  left_gripper_left_finger_joint:   {has_velocity_limits: true, max_velocity: 0.05, has_acceleration_limits: true, max_acceleration: 0.5}
+  left_gripper_right_finger_joint:  {has_velocity_limits: true, max_velocity: 0.05, has_acceleration_limits: true, max_acceleration: 0.5}
+  right_gripper_left_finger_joint:  {has_velocity_limits: true, max_velocity: 0.05, has_acceleration_limits: true, max_acceleration: 0.5}
+  right_gripper_right_finger_joint: {has_velocity_limits: true, max_velocity: 0.05, has_acceleration_limits: true, max_acceleration: 0.5}
