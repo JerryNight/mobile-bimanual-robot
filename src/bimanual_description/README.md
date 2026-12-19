@@ -16,10 +16,10 @@ ros2_control 配置。第一版形态：
 | 驱动轮 | r=0.11 m，w=0.06 m，y=+-0.30 m（轮距 0.60 m） |
 | 万向支撑轮 | r=0.04 m，x=+-0.27 m，低摩擦球体 |
 | 躯干立柱 | 0.30 x 0.26 x 0.80 m，18 kg，中心 z=0.49 m |
-| 肩部安装座 | y=+-0.20 m，z=0.78 m（离地 1.00 m） |
+| 肩部安装座 | y=+-0.19 m，z=0.78 m（离地 1.00 m），基座 z 轴朝左右两侧 |
 | 头部 | 0.12 x 0.16 x 0.11 m，1.2 kg，前移 0.09 m |
 | 头部相机 | 640x480 RGB-D，10 Hz，向下俯 0.30 rad |
-| 机械臂 | 2 x UR5e（ur_description，tf_prefix left_/right_） |
+| 机械臂 | 2 x UR5e，左右镜像安装（左 rpy=(-pi/2, pi/2, 0)，右 rpy=(pi/2, pi/2, 0)） |
 | 夹爪 | 两指平行夹爪，prismatic，行程 0.035 m |
 | 激光雷达 | gpu_lidar，360 点，10 Hz，装在车体前部上方 |
 
@@ -85,8 +85,8 @@ python3 ~/project/mobile_bimanual_ws/tools/bimanual_smoke_test.py
        left_gripper_controller=active, right_gripper_controller=active
 [PASS] tf_odom_to_base_link: base_link in odom: x=0.000
 [PASS] sensors: {'scan': 11, 'image': 9, 'depth': 9, 'info': 11}
-[PASS] left_arm_home: status=4, max_error=0.0002 rad
-[PASS] right_arm_home: status=4, max_error=0.0003 rad
+[PASS] left_arm_stow: status=4, max_error=0.0002 rad
+[PASS] right_arm_stow: status=4, max_error=0.0003 rad
 [PASS] left_gripper: open_err=0.0000, close_err=0.0000
 [PASS] right_gripper: open_err=0.0000, close_err=0.0000
 [PASS] diff_drive: odom moved 0.444 m in 2 s
@@ -108,8 +108,9 @@ SMOKE_TEST: PASSED
    改成 2 ms 后 CPU 降到约 300%，`list_controllers` 稳定。
 5. **控制器串行激活**：Jazzy 的 spawner 并发请求 controller_manager 会
    互锁，因此 launch 里用 `OnProcessExit` 串成一条链。
-6. **UR5e 零位姿态**：`ur_description` 的 q=0 是手臂水平前伸，此时手臂会
-   出现在头部相机视野里；后续课程会用“收拢姿态”把手臂移出视场。
+6. **UR5e 零位姿态取决于安装方向**：`ur_description` 的 q=0 是“手臂沿基座
+   +x 伸出”。左右镜像安装后零位变成两条手臂竖直下垂在身体两侧；
+   真正用于“收拢”的是 STOW 姿态（见第 7 节）。
 7. **速度限制**：整机重、重心高，第一版 diff_drive 限速 0.5 m/s。
 
 ## 6. 辅助脚本
@@ -120,3 +121,41 @@ SMOKE_TEST: PASSED
 | `tools/arm_ik_home.py` | 数值 IK，用来解 home 姿态 |
 | `tools/bimanual_smoke_test.py` | 整机最小闭环验收 |
 | `tools/save_camera_frame.py` | 保存一帧头部 RGB / 深度图 |
+## 7. 安装方向与收拢姿态（2026-12-19 复盘修改）
+
+初版把两套 UR5e 都按 `rpy="0 0 0"` 装在躯干上，结果两条手臂朝向完全一样，
+都朝前伸；而且把“双手举在胸前”当作 home 姿态，既挡头部相机，也不像收拢。
+
+### 7.1 镜像肩部
+
+```text
+left_ur5e  origin rpy = (-pi/2, pi/2, 0)   基座 z 轴 -> +y（向左），零位 -> -z（向下）
+right_ur5e origin rpy = (+pi/2, pi/2, 0)   基座 z 轴 -> -y（向右），零位 -> -z（向下）
+```
+
+两个基座坐标系正好相差绕世界 z 轴 180°（`Rz(pi)`），因此：
+
+- 基座 z 轴（shoulder_pan 轴）水平朝左右两侧，像人的肩关节；
+- q=0 时两条手臂都竖直下垂；
+- 同一个 pan 指令会让两臂朝相反方向摆动（左右镜像）。
+
+### 7.2 STOW（收拢）姿态
+
+```text
+left  stow = [-1.0, -0.17, 1.89, 0.13, -1.11, 1.2]
+right stow = [-2.142, -2.972, -1.89, 3.012, 1.11, -1.927]
+```
+
+FK 验证结果（base_link 坐标系）：
+
+| link | left | right |
+|---|---|---|
+| shoulder | (0, 0.353, 0.770) | (0, -0.353, 0.770) |
+| elbow | (0.352, 0.424, 0.544) | (0.352, -0.424, 0.544) |
+| TCP | (0.142, 0.283, 0.386) | (0.142, -0.283, 0.386) |
+
+左右肘部镜像误差 0.000 m，双手折叠在腹前，不遮挡头部相机视野。
+
+右臂的 STOW 不是手写出来的，而是先固定左臂姿态，再用“位置 + 夹爪朝向 + 肘部
+位置”做一次数值搜索得到的严格镜像解（`tools/arm_ik_home.py` 求解思路相同，
+只是额外约束了肘部位置）。

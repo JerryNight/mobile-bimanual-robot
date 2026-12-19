@@ -5,7 +5,7 @@
   1. 六个控制器是否全部 active；
   2. odom -> base_footprint -> base_link 的 TF 是否连通；
   3. 头部 RGB-D 相机与激光雷达是否在发布数据；
-  4. 左右臂能否执行一条 home 轨迹并到位；
+  4. 左右臂能否执行一条收拢（stow）轨迹并到位；
   5. 左右夹爪能否张开、闭合；
   6. 发布 /cmd_vel 后 /odom 与 TF 是否真的动了。
 """
@@ -43,10 +43,11 @@ RIGHT_ARM_JOINTS = [
     "right_wrist_3_joint",
 ]
 
-# 由 tools/arm_ik_home.py 解出的“双手举在胸前”姿态：
-# 两臂 TCP 分别位于 (0.45, +-0.32, 0.80) m（base_link），夹爪朝下。
-LEFT_HOME = [-0.0297, -0.9949, 1.6353, 0.9304, 1.5708, 1.9812]
-RIGHT_HOME = [-0.5510, -1.3650, 2.2120, -2.4180, -1.5710, 2.2730]
+# 收拢姿态（STOW）：两臂折叠在腹前，不遮挡头部相机、也不向前伸出。
+# TCP 位于 (0.14, +-0.28, 0.39) m（base_link），肘部在 (0.35, +-0.42, 0.54) m。
+# 左右两侧通过 FK 搜索出严格镜像解（肘部位置镜像误差为 0）。
+LEFT_STOW = [-1.0, -0.17, 1.89, 0.13, -1.11, 1.2]
+RIGHT_STOW = [-2.142, -2.972, -1.89, 3.012, 1.11, -1.927]
 
 LEFT_GRIPPER_JOINTS = [
     "left_gripper_left_finger_joint",
@@ -258,15 +259,15 @@ def main():
             report("sensors", got_sensors, str(node.msg_counts))
         )
 
-        # 4. 左右臂 home 轨迹
+        # 4. 左右臂 stow（收拢）轨迹
         for side, joints, home in (
-            ("left", LEFT_ARM_JOINTS, LEFT_HOME),
-            ("right", RIGHT_ARM_JOINTS, RIGHT_HOME),
+            ("left", LEFT_ARM_JOINTS, LEFT_STOW),
+            ("right", RIGHT_ARM_JOINTS, RIGHT_STOW),
         ):
             client = node.arm_clients[side]
             if not client.wait_for_server(timeout_sec=30.0):
                 results.append(
-                    report(f"{side}_arm_home", False, "action unavailable")
+                    report(f"{side}_arm_stow", False, "action unavailable")
                 )
                 continue
             status = node.send_trajectory(client, joints, home, 4.0)
@@ -278,7 +279,7 @@ def main():
             ok = status == GoalStatus.STATUS_SUCCEEDED and max_error < 0.05
             results.append(
                 report(
-                    f"{side}_arm_home",
+                    f"{side}_arm_stow",
                     ok,
                     f"status={status}, max_error={max_error:.4f} rad",
                 )

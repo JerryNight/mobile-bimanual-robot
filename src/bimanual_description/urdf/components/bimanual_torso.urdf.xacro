@@ -20,7 +20,7 @@
       value="${base_box_height / 2.0 + torso_height / 2.0}"/>
 
   <!-- ===== 肩部安装位参数 ===== -->
-  <xacro:property name="shoulder_y_offset" value="0.20"/>
+  <xacro:property name="shoulder_y_offset" value="0.19"/>
   <!-- 肩关节高度：让出躯干顶部一段给头部。 -->
   <xacro:property name="shoulder_z_offset"
       value="${base_box_height / 2.0 + torso_height - 0.12}"/>

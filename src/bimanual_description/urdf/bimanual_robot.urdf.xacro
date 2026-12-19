@@ -78,6 +78,9 @@
          left_shoulder_pan_joint ... left_tool0
          right_shoulder_pan_joint ... right_tool0
        两个机械臂的关节、link、控制器名称因此互不冲突。 -->
+  <!-- 左臂装在躯干左侧：基座 z 轴指向 +y（向左），零位时整条手臂竖直下垂。
+       rpy = (-pi/2, pi/2, 0) 即：先绕 x 轴转 -90° 让 z 轴指向 +y，
+       再绕 y 轴转 +90° 让零位手臂方向（基座 +x）指向 -z。 -->
   <xacro:ur_robot
     name="left_ur5e"
     tf_prefix="left_"
@@ -87,9 +90,11 @@
     physical_parameters_file="$(find ur_description)/config/ur5e/physical_parameters.yaml"
     visual_parameters_file="$(find ur_description)/config/ur5e/visual_parameters.yaml"
     safety_limits="$(arg safety_limits)">
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0 0 0" rpy="${-pi/2} ${pi/2} 0"/>
   </xacro:ur_robot>
 
+  <!-- 右臂装在躯干右侧：基座 z 轴指向 -y（向右），零位同样竖直下垂。
+       rpy = (+pi/2, pi/2, 0)，与左臂相差绕 x 轴 180°，形成镜像肩部。 -->
   <xacro:ur_robot
     name="right_ur5e"
     tf_prefix="right_"
@@ -99,7 +104,7 @@
     physical_parameters_file="$(find ur_description)/config/ur5e/physical_parameters.yaml"
     visual_parameters_file="$(find ur_description)/config/ur5e/visual_parameters.yaml"
     safety_limits="$(arg safety_limits)">
-    <origin xyz="0 0 0" rpy="0 0 0"/>
+    <origin xyz="0 0 0" rpy="${pi/2} ${pi/2} 0"/>
   </xacro:ur_robot>
 
   <!-- ===== 左右平行夹爪 ===== -->
