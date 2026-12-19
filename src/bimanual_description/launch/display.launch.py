@@ -14,18 +14,18 @@ from launch_ros.parameter_descriptions import ParameterValue
 # 显示时默认用收拢姿态（STOW），而不是 UR5e 全零位：
 # 全零位下手臂会穿进底盘，而且左右只是旋转对称、看起来“一前一后”。
 STOW_ZEROS = {
-    'left_shoulder_pan_joint': -1.3,
-    'left_shoulder_lift_joint': -0.17,
-    'left_elbow_joint': 1.89,
-    'left_wrist_1_joint': 0.13,
-    'left_wrist_2_joint': -1.11,
-    'left_wrist_3_joint': 1.2,
-    'right_shoulder_pan_joint': -1.842,
-    'right_shoulder_lift_joint': -2.972,
-    'right_elbow_joint': -1.89,
-    'right_wrist_1_joint': 3.012,
-    'right_wrist_2_joint': 1.11,
-    'right_wrist_3_joint': -0.854,
+    'left_shoulder_pan_joint': -0.17,
+    'left_shoulder_lift_joint': 0.10,
+    'left_elbow_joint': -2.57,
+    'left_wrist_1_joint': 2.52,
+    'left_wrist_2_joint': 1.38,
+    'left_wrist_3_joint': 0.86,
+    'right_shoulder_pan_joint': -2.972,
+    'right_shoulder_lift_joint': 3.042,
+    'right_elbow_joint': 2.57,
+    'right_wrist_1_joint': 0.622,
+    'right_wrist_2_joint': -1.38,
+    'right_wrist_3_joint': -0.594,
 }
 
 

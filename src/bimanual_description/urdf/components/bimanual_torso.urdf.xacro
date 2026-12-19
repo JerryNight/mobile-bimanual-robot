@@ -20,13 +20,14 @@
       value="${base_box_height / 2.0 + torso_height / 2.0}"/>
 
   <!-- ===== 肩部安装位参数 ===== -->
-  <xacro:property name="shoulder_y_offset" value="0.19"/>
+  <xacro:property name="shoulder_y_offset" value="0.21"/>
   <!-- 肩关节高度：让出躯干顶部一段给头部。 -->
   <xacro:property name="shoulder_z_offset"
       value="${base_box_height / 2.0 + torso_height - 0.12}"/>
-  <xacro:property name="arm_mount_length" value="0.12"/>
-  <xacro:property name="arm_mount_width" value="0.10"/>
-  <xacro:property name="arm_mount_height" value="0.12"/>
+  <xacro:property name="arm_mount_length" value="0.08"/>
+  <!-- 安装脖子横跨从躯干侧面(0.13)到机械臂基座平面(0.21)之间的间隙 -->
+  <xacro:property name="arm_mount_width" value="${shoulder_y_offset - torso_width / 2.0}"/>
+  <xacro:property name="arm_mount_height" value="0.08"/>
   <xacro:property name="arm_mount_mass" value="0.50"/>
 
   <!-- ===== 头部与相机参数 ===== -->
@@ -50,14 +51,15 @@
   <xacro:macro name="bimanual_arm_mount" params="side y_sign">
     <link name="${side}_arm_mount_link">
       <visual>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
+        <!-- 盒子从机械臂基座平面往躯干方向退半个宽度，正好填满中间的缝 -->
+        <origin xyz="0 ${-y_sign * arm_mount_width / 2.0} 0" rpy="0 0 0"/>
         <geometry>
           <box size="${arm_mount_length} ${arm_mount_width} ${arm_mount_height}"/>
         </geometry>
         <material name="torso_gray"/>
       </visual>
       <collision>
-        <origin xyz="0 0 0" rpy="0 0 0"/>
+        <origin xyz="0 ${-y_sign * arm_mount_width / 2.0} 0" rpy="0 0 0"/>
         <geometry>
           <box size="${arm_mount_length} ${arm_mount_width} ${arm_mount_height}"/>
         </geometry>
