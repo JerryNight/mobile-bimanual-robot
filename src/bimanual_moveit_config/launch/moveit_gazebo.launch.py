@@ -53,7 +53,8 @@ def generate_launch_description():
         package='moveit_ros_move_group',
         executable='move_group',
         output='screen',
-        parameters=[moveit_config.to_dict(), {'use_sim_time': True}],
+        parameters=[moveit_config.to_dict(), {'use_sim_time': True,
+                                       'moveit_manage_controllers': False}],
     )
 
     # ---- 3) 场景碰撞体 ----
