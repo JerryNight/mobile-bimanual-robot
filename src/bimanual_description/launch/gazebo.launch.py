@@ -174,6 +174,21 @@ def generate_launch_description():
         )
         previous = spawner
 
+    # 全部控制器激活后，把两条手臂折回收拢姿态（UR5e 全零位会让手臂穿过底盘）。
+    stow_pose_node = Node(
+        package='bimanual_description',
+        executable='set_stow_pose.py',
+        output='screen',
+    )
+    event_handlers.append(
+        RegisterEventHandler(
+            OnProcessExit(
+                target_action=previous,
+                on_exit=[TimerAction(period=1.0, actions=[stow_pose_node])],
+            )
+        )
+    )
+
     rviz = Node(
         package='rviz2',
         executable='rviz2',
