@@ -262,7 +262,7 @@
     <include>
       <uri>model://tray</uri>
       <name>tray_kitchen</name>
-      <pose>3.97 -1.35 0.74 0 0 0</pose>
+      <pose>3.97 -1.35 0.7395 0 0 0</pose>
     </include>
 
   </world>
