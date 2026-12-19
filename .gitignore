@@ -3,3 +3,7 @@ install/
 log/
 __pycache__/
 *.pyc
+
+# 采集的数据集不进 git（只保留说明文件）
+datasets/*
+!datasets/README.md

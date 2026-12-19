@@ -277,3 +277,67 @@ ros2 launch bimanual_description gazebo.launch.py spawn_x:=3.25 spawn_y:=-1.35 s
 
 - 工位 A（见桌面上红/蓝方块、绿圆柱、收纳筐）
 - 工位 B（见台面上的蓝方块、绿圆柱、易拉罐和灶台）
+
+## 9. 第 23 课（下）：头部相机 TF / 标定 / RGB-D 数据采集
+
+### 外参（base_link <- head_camera_optical_frame）
+
+```
+[[-0.0000, -0.3894,  0.9211,  0.1650]
+ [-1.0000,  0.0000, -0.0000,  0.0000]
+ [ 0.0000, -0.9211, -0.3894,  0.9250]
+ [ 0.0000,  0.0000,  0.0000,  1.0000]]
+camera position in base_link: (0.165, 0.000, 0.925)
+```
+
+自检工具：`tools/head_camera_check.py --station a|b`
+（读 TF 外参 + camera_info 内参 → 颜色阈值找物体 → 像素+深度反投影 → 与场景真值比）
+
+### 内参（来自 /head_camera/camera_info，已与 60° 水平视场核对）
+
+| 参数 | 值 |
+|---|---|
+| 分辨率 | 640 × 480 |
+| fx = fy | **554.38**（= (640/2)/tan(30°)） |
+| cx, cy | 320, 240 |
+| 畸变 | plumb_bob，D 全 0（仿真理想相机） |
+
+标定结果存到 `config/head_camera_calibration.yaml`。
+
+### 反投影自检结果
+
+工位 A（餐桌）：
+
+```text
+red_cube    pixel=(141,295) depth=0.620 -> base=[0.712 0.200 0.627] err=0.021 m
+blue_cube   pixel=(248,295) depth=0.620 -> base=[0.712 0.080 0.627] err=0.021 m
+green_cylinder pixel=(353,287) depth=0.618 -> base=[0.714 -0.037 0.636] err=0.019 m
+reconstructed red-blue distance: 0.120 m (gt 0.12 m)
+```
+
+工位 B（厨房台面）：
+
+```text
+blue_cube   err=0.019 m
+green_cylinder err=0.017 m
+can         err=0.024 m
+```
+
+误差 ~2 cm ≈ 物体半径（测得的是可见表面而不是几何中心），尺度与位置一致。
+
+### 数据采集
+
+```bash
+python3 tools/collect_head_rgbd.py --station a --frames 3
+python3 tools/collect_head_rgbd.py --station b --frames 3
+```
+
+输出在 `datasets/head_rgbd/station_{a,b}/`：`rgb_###.png`、`depth_###.npy`、`meta.json`
+（内参 / 外参 / 场景真值 / 帧时间戳）。`datasets/` 不入 git（保留 README）。
+
+### 踩坑
+
+- ROS 图像消息的通道顺序是 **RGB**（不是 OpenCV 的 BGR）：颜色阈值掩码里把
+  `rgb[:,:,2]` 当 B、`rgb[:,:,0]` 当 R 传，否则会把木纹桌面误判成红色、蓝色物体直接“隐身”。
+- 纯阈值 `r>120 且 g<90` 会误抓木纹桌面（木色偏暖）→ 改成“主色占优差值”
+  （如 `r-g>60 且 r-b>60`）。
