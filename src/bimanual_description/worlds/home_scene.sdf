@@ -209,7 +209,7 @@
     <include>
       <uri>model://basket</uri>
       <name>basket_living</name>
-      <pose>-3.01 1.52 0.812 0 0 1.5707963</pose>
+      <pose>-2.98 0.77 0.812 0 0 1.5707963</pose>
     </include>
 
     <!-- ============ 厨房（x > 0） ============ -->
