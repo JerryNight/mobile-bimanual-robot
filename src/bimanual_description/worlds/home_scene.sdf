@@ -244,17 +244,25 @@
     <include>
       <uri>model://obj_can</uri>
       <name>kitchen_can</name>
-      <pose>3.90 -1.55 0.80 0 0 0</pose>
+      <pose>3.90 -1.80 0.80 0 0 0</pose>
     </include>
     <include>
       <uri>model://green_cylinder</uri>
       <name>kitchen_green_cylinder</name>
-      <pose>3.90 -1.35 0.775 0 0 0</pose>
+      <pose>3.90 -0.90 0.775 0 0 0</pose>
     </include>
     <include>
       <uri>model://blue_cube</uri>
       <name>kitchen_blue_cube</name>
-      <pose>3.90 -1.15 0.765 0 0 0</pose>
+      <pose>3.90 -0.73 0.765 0 0 0</pose>
+    </include>
+
+    <!-- 托盘（第 26 课）：放在厨房台面上，左右两个竖直把手给两只机械臂夹持。
+         台面高 0.74 m，托盘原点在底面中心；base_link(工位B) 下中心 (0.72, 0.0) -->
+    <include>
+      <uri>model://tray</uri>
+      <name>tray_kitchen</name>
+      <pose>3.97 -1.35 0.74 0 0 0</pose>
     </include>
 
   </world>
