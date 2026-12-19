@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""第 27 课：双臂任务层 —— 工位 A 抓取 → 自己开到工位 B → 工位 B 抓取。
+
+完整链路（还没有导航层时的"手工版"）：
+
+    IDLE ──(加载工位 A 场景)──▶ A_LOOK ──▶ A_PICK ──▶ DRIVE_TO_B ──▶ B_LOOK ──▶ B_PICK ──▶ DONE
+         (感知 /detections)    (MoveIt)   (/cmd_vel + odom)   (感知)      (MoveIt)      └─▶ ABORT
+
+  * 感知：订阅 /detections（bimanual_perception/yolo_seg_detector 发布，frame=base_link）
+  * 规划：MoveItTask —— compute_ik / plan_kinematic_path / compute_cartesian_path / attach
+  * 移动：/cmd_vel -> diff_drive_controller，用 odom->base_footprint 的 TF 做闭环
+  * 场景：到站后重新把该工位的碰撞体发到 PlanningScene（站 A / 站 B 各一份）
+  * 失败：状态机 retry -> 重看一遍再抓；超过次数 -> ABORT（张爪 + 回 STOW 收尾）
+
+用法（工位 A 起仿真，注意别再起 load_scene，任务层自己管场景）：
+  ros2 launch bimanual_moveit_config moveit_gazebo.launch.py gui:=false rviz:=false station:=a
+  ros2 launch bimanual_perception yolo_seg_detector.launch.py
+  python3 -m bimanual_task_manager.task_manager      # 或 ros2 run bimanual_task_manager task_manager
+"""
+
+import math
+import time
+
+import numpy as np
+import rclpy
+from geometry_msgs.msg import Twist
+from rclpy.duration import Duration
+from tf2_ros import Buffer, TransformListener
+from vision_msgs.msg import Detection3DArray
+
+from bimanual_task_manager.moveit_client import MoveItTask, top_down_quat
+from bimanual_task_manager.scene_objects import PLACE_TARGETS, STATION_OBJECTS
+from bimanual_task_manager.task_state_machine import State, TaskStateMachine
+
+STOW_LEFT = [-0.17, 0.10, -2.57, 2.52, 1.38, 0.86]
+SEED_LEFT = [-2.265, 0.739, -1.475, 0.736, -0.694, -0.285]   # IK 种子（前伸的中转姿态）
+GRIP_OPEN = 0.030
+GRIP_CLOSE = 0.007
+FINGER_BELOW_TCP = 0.030
+SHOULDER_LEFT = np.array([0.0, 0.372, 0.770])
+REACH_LEFT = 0.80
+NOMINAL_SIZES = {
+    'red_cube': (0.05, 0.05, 0.05),
+    'blue_cube': (0.05, 0.05, 0.05),
+    'green_cylinder': (0.05, 0.05, 0.07),
+    'can': (0.066, 0.066, 0.12),
+}
+
+
+def wrap_angle(angle):
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+class TaskManager(MoveItTask):
+    def __init__(self):
+        super().__init__('bimanual_task_manager')
+        self.declare_parameter('spawn_x', -2.20)
+        self.declare_parameter('spawn_y', 1.20)
+        self.declare_parameter('spawn_yaw', 3.14159265)
+        self.declare_parameter('route_world', '0.00,0.05')
+        self.declare_parameter('station_b_x', 3.25)
+        self.declare_parameter('station_b_y', -1.35)
+        self.declare_parameter('station_b_yaw', 0.0)
+        self.declare_parameter('look_timeout', 15.0)
+
+        self.spawn_pose = (float(self.get_parameter('spawn_x').value),
+                           float(self.get_parameter('spawn_y').value),
+                           float(self.get_parameter('spawn_yaw').value))
+        self.station_b = (float(self.get_parameter('station_b_x').value),
+                          float(self.get_parameter('station_b_y').value),
+                          float(self.get_parameter('station_b_yaw').value))
+        self.route_world = [
+            tuple(float(v) for v in pair.split(','))
+            for pair in str(self.get_parameter('route_world').value).split(';')
+            if pair.strip()
+        ]
+        self.look_timeout = float(self.get_parameter('look_timeout').value)
+
+        self.detections = None
+        self.detections_time = 0.0
+        self.create_subscription(Detection3DArray, '/detections',
+                                 self.on_detections, 10)
+        self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+
+    # ------------------------------- 感知 -------------------------------
+    def on_detections(self, msg):
+        self.detections = msg
+        self.detections_time = time.time()
+
+    def detection_list(self):
+        """把 /detections 摊平成 [(name, score, center, size), ...]。"""
+        out = []
+        if self.detections is None:
+            return out
+        for det in self.detections.detections:
+            if not det.results:
+                continue
+            hyp = det.results[0].hypothesis
+            c = det.bbox.center.position
+            s = det.bbox.size
+            out.append((hyp.class_id, float(hyp.score),
+                        np.array([c.x, c.y, c.z]), np.array([s.x, s.y, s.z])))
+        return out
+
+    def wait_for_target(self, timeout):
+        """等一个"左臂够得着"的检测结果，取最近的那个。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            self.spin_for(0.2)
+            if self.detections is None or time.time() - self.detections_time > 3.0:
+                continue
+            candidates = [item for item in self.detection_list()
+                          if np.linalg.norm(item[2] - SHOULDER_LEFT) <= REACH_LEFT]
+            if candidates:
+                candidates.sort(key=lambda item: np.linalg.norm(item[2] - SHOULDER_LEFT))
+                return candidates[0]
+        return None
+
+    # --------------------------- PlanningScene ---------------------------
+    def set_station_scene(self, station):
+        """换工位：删掉另一个工位的碰撞体，把本站的盒子发进 PlanningScene。"""
+        for other, objects in STATION_OBJECTS.items():
+            if other == station:
+                continue
+            for obj_id, _size, _center in objects:
+                self.remove_world_box(obj_id)
+        for obj_id, size, center in STATION_OBJECTS[station]:
+            self.add_world_box(obj_id, center, size)
+
+    # ------------------------------ 底层移动 ------------------------------
+    def odom_pose(self):
+        try:
+            tf = self.tf_buffer.lookup_transform('odom', 'base_footprint',
+                                                 rclpy.time.Time())
+        except Exception:                       # noqa: BLE001
+            return None
+        t = tf.transform.translation
+        q = tf.transform.rotation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                         1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        return np.array([t.x, t.y, yaw])
+
+    def world_to_odom(self, x, y, yaw):
+        """世界坐标 -> odom（odom 原点 = 出生点，x 轴 = 出生时的车头方向）。"""
+        x0, y0, yaw0 = self.spawn_pose
+        c, s = math.cos(-yaw0), math.sin(-yaw0)
+        dx, dy = x - x0, y - y0
+        return c * dx - s * dy, s * dx + c * dy, yaw - yaw0
+
+    def drive_to(self, x, y, yaw=None, timeout=90.0, tol_xy=0.05, tol_yaw=0.06):
+        """开到一个 odom 目标点。
+
+        yaw=None 表示"中间航点"：到点到就算过，**不原地转朝向**。
+        （踩过的坑：中间航点也要求对齐 yaw=0，车会在门洞里原地打转，被门框卡住，
+          轮子空转、里程计还在涨 —— 看着"到了"，其实车根本没动。）
+        """
+        started = time.time()
+        twist = Twist()
+        next_log = 0.0
+        while time.time() - started < timeout:
+            pose = self.odom_pose()
+            if pose is not None:
+                dx, dy = x - pose[0], y - pose[1]
+                dist = math.hypot(dx, dy)
+                heading = wrap_angle(math.atan2(dy, dx) - pose[2]) if dist > 1e-6 else 0.0
+                if dist > tol_xy:
+                    if abs(heading) > 0.35:
+                        twist.linear.x = 0.0
+                        twist.angular.z = max(-0.4, min(0.4, 1.0 * heading))
+                    else:
+                        twist.linear.x = max(0.06, min(0.20, 0.6 * dist))
+                        twist.angular.z = max(-0.4, min(0.4, 1.0 * heading))
+                elif yaw is None:
+                    self.cmd_pub.publish(Twist())
+                    self.spin_for(0.2)
+                    return True
+                else:
+                    yaw_err = wrap_angle(yaw - pose[2])
+                    if abs(yaw_err) < tol_yaw:
+                        self.cmd_pub.publish(Twist())
+                        self.spin_for(0.3)
+                        return True
+                    twist.linear.x = 0.0
+                    twist.angular.z = max(-0.3, min(0.3, 0.8 * yaw_err))
+                if time.time() > next_log:
+                    print('    drive: pose=(%.2f, %.2f, %.2f) -> target=(%.2f, %.2f) '
+                          'dist=%.2f heading=%.2f' %
+                          (pose[0], pose[1], pose[2], x, y, dist, heading))
+                    next_log = time.time() + 2.0
+            self.cmd_pub.publish(twist)
+            self.spin_for(0.1)
+        self.cmd_pub.publish(Twist())
+        self.spin_for(0.3)
+        return False
+
+    def back_up(self, distance=0.30, timeout=20.0):
+        """先直着倒退一段。
+
+        工位 A 停车时车头离餐桌只有 0.63 m，原地转向时车/手臂贴着桌子
+        （试过两次都在这里把车顶到桌子上、车身被顶歪）。先退 30 cm 腾出空间再转。
+        """
+        start = self.odom_pose()
+        if start is None:
+            return False
+        started = time.time()
+        twist = Twist()
+        while time.time() - started < timeout:
+            pose = self.odom_pose()
+            if pose is not None and math.hypot(pose[0] - start[0], pose[1] - start[1]) >= distance:
+                break
+            twist.linear.x = -0.12
+            twist.angular.z = 0.0
+            self.cmd_pub.publish(twist)
+            self.spin_for(0.1)
+        self.cmd_pub.publish(Twist())
+        self.spin_for(0.4)
+        pose = self.odom_pose()
+        print('  back_up -> odom pose=(%.2f, %.2f, %.2f)' %
+              (pose[0], pose[1], pose[2]) if pose is not None else '  back_up -> ?')
+        return True
+
+    def drive_route(self):
+        """按航点从工位 A 开到工位 B（世界坐标），到终点后再对准工位 B 的朝向。"""
+        self.back_up(0.30)
+        for wx, wy in self.route_world:
+            ox, oy, _ = self.world_to_odom(wx, wy, 0.0)
+            print('  waypoint world=(%.2f, %.2f) odom=(%.2f, %.2f)' % (wx, wy, ox, oy))
+            if not self.drive_to(ox, oy, yaw=None, timeout=60.0, tol_xy=0.10):
+                print('  ! 中途航点超时，继续下一个')
+        bx, by, byaw = self.station_b
+        ox, oy, oyaw = self.world_to_odom(bx, by, byaw)
+        return self.drive_to(ox, oy, yaw=oyaw, timeout=120.0, tol_xy=0.04, tol_yaw=0.06)
+
+    # ------------------------------ 抓放 ------------------------------
+    def pick_and_place(self, target, place):
+        """抓一个目标 -> 放到 place（'basket' | 'tray'）。返回 True/False。"""
+        name, score, center, size = target
+        quat = top_down_quat(0.0)
+        bottom = center[2] - size[2] / 2.0
+        grasp_z = bottom + FINGER_BELOW_TCP + 0.010
+        pre = np.array([center[0], center[1], grasp_z + 0.12])
+        grasp = np.array([center[0], center[1], grasp_z])
+        lift = np.array([center[0], center[1], grasp_z + 0.15])
+
+        if place == 'basket':
+            above = np.array(PLACE_TARGETS['basket']['above'], dtype=float)
+            drop = np.array([0.78, 0.43, PLACE_TARGETS['basket']['drop_z']])
+        else:
+            ax, ay = PLACE_TARGETS['tray']['above_xyz']
+            drop_z = PLACE_TARGETS['tray']['surface_z'] + size[2] / 2.0 + 0.016
+            above = np.array([ax, ay, drop_z + 0.15])
+            drop = np.array([ax, ay, drop_z])
+
+        print('  target %s score=%.2f center=[%.3f %.3f %.3f]' %
+              (name, score, center[0], center[1], center[2]))
+
+        # ---- IK（MoveIt /compute_ik）----
+        sols = {}
+        seed = np.array(SEED_LEFT)
+        for label, point in (('pregrasp', pre), ('grasp', grasp), ('lift', lift),
+                             ('above', above), ('drop', drop)):
+            q = self.ik_tcp('left', point, quat, seed=seed, fingers=GRIP_OPEN)
+            if q is None:
+                print('  ! IK failed: %s' % label)
+                return False
+            sols[label] = q
+            seed = q
+
+        print('  STEP OPEN')
+        self.grip('left', GRIP_OPEN, 1.0)
+
+        print('  STEP PREGRASP (OMPL)')
+        traj = self.plan_joint_goal('left', sols['pregrasp'])
+        if traj is None or not self.exec_arm('left', traj):
+            return False
+
+        print('  STEP GRASP (Cartesian)')
+        traj, frac, _code = self.plan_cartesian('left', [(grasp, quat)], max_step=0.01)
+        print('    fraction=%.2f' % frac)
+        if frac < 0.99 or not self.exec_arm('left', traj):
+            return False
+
+        print('  STEP CLOSE')
+        self.grip('left', GRIP_CLOSE, 1.5)
+
+        print('  STEP ATTACH')
+        self.attach_box('left', name, center, NOMINAL_SIZES.get(name, tuple(size)))
+
+        print('  STEP LIFT (Cartesian)')
+        traj, frac, _code = self.plan_cartesian('left', [(lift, quat)], max_step=0.01)
+        print('    fraction=%.2f' % frac)
+        if frac < 0.99 or not self.exec_arm('left', traj):
+            return False
+
+        print('  STEP CARRY (OMPL)')
+        traj = self.plan_joint_goal('left', sols['above'])
+        if traj is None or not self.exec_arm('left', traj):
+            return False
+
+        print('  STEP PLACE (Cartesian)')
+        traj, frac, _code = self.plan_cartesian('left', [(drop, quat)], max_step=0.01)
+        print('    fraction=%.2f' % frac)
+        if frac < 0.99 or not self.exec_arm('left', traj):
+            return False
+
+        print('  STEP OPEN (drop)')
+        self.grip('left', GRIP_OPEN, 1.0)
+
+        print('  STEP DETACH')
+        self.detach_object('left', name)
+        self.add_world_box(name,
+                           [drop[0], drop[1], drop[2] - 0.02],
+                           NOMINAL_SIZES.get(name, tuple(size)))
+
+        print('  STEP RETREAT (Cartesian up)')
+        traj, frac, _code = self.plan_cartesian('left', [(above, quat)], max_step=0.01)
+        if frac >= 0.99:
+            self.exec_arm('left', traj)
+
+        print('  STEP STOW (OMPL)')
+        traj = self.plan_joint_goal('left', STOW_LEFT)
+        if traj is not None:
+            self.exec_arm('left', traj)
+        return True
+
+    def safe_cleanup(self):
+        """ABORT 收场：张爪 + 回 STOW。"""
+        print('  cleanup: open gripper + stow')
+        self.grip('left', GRIP_OPEN, 1.0)
+        traj = self.plan_joint_goal('left', STOW_LEFT)
+        if traj is not None:
+            self.exec_arm('left', traj)
+
+    # ------------------------------ 主循环 ------------------------------
+    def run(self):
+        machine = TaskStateMachine(max_retries=2)
+        current_target = None
+        while rclpy.ok() and not machine.is_finished():
+            state = machine.state
+            print('STATE %s' % state.value, flush=True)
+
+            if state == State.IDLE:
+                self.wait_ready(timeout=90.0)
+                self.set_station_scene('a')
+                machine.advance('ok')
+
+            elif state == State.A_LOOK:
+                current_target = self.wait_for_target(self.look_timeout)
+                if current_target is None:
+                    print('  ! 工位 A 没看到可抓的目标')
+                    machine.advance('retry', 'no target')
+                else:
+                    print('  see %s score=%.2f center=%s' %
+                          (current_target[0], current_target[1],
+                           np.round(current_target[2], 3)))
+                    machine.advance('ok')
+
+            elif state == State.A_PICK:
+                ok = self.pick_and_place(current_target, 'basket')
+                machine.advance('ok' if ok else 'retry', 'pick A')
+
+            elif state == State.DRIVE_TO_B:
+                ok = self.drive_route()
+                if ok:
+                    self.set_station_scene('b')
+                machine.advance('ok' if ok else 'fail', 'drive')
+
+            elif state == State.B_LOOK:
+                current_target = self.wait_for_target(self.look_timeout)
+                if current_target is None:
+                    print('  ! 工位 B 没看到可抓的目标')
+                    machine.advance('retry', 'no target')
+                else:
+                    print('  see %s score=%.2f center=%s' %
+                          (current_target[0], current_target[1],
+                           np.round(current_target[2], 3)))
+                    machine.advance('ok')
+
+            elif state == State.B_PICK:
+                ok = self.pick_and_place(current_target, 'tray')
+                machine.advance('ok' if ok else 'retry', 'pick B')
+
+        if machine.state == State.ABORT:
+            self.safe_cleanup()
+            print('TASK: ABORT')
+        else:
+            print('TASK: DONE')
+
+        print('state history:')
+        for item in machine.history:
+            print('   ', item)
+
+
+def main():
+    rclpy.init()
+    node = TaskManager()
+    try:
+        node.run()
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
