@@ -1,0 +1,109 @@
+<?xml version="1.0"?>
+<robot name="bimanual_robot" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <!--
+    移动双臂上半身视觉抓取机器人 —— 整机描述（第 22 课）。
+
+    形态：
+      差速移动底盘 + 固定躯干立柱 + 固定头部 RGB-D 相机 + 左右两套 UR5e
+      + 左右平行夹爪 + 2D 激光雷达。
+
+    坐标树：
+      odom -> base_footprint -> base_link
+        +-> left_wheel / right_wheel
+        +-> front_caster_wheel / rear_caster_wheel
+        +-> lidar_link
+        +-> torso_link
+        |     +-> left_arm_mount_link -> left_* (UR5e)
+        |     |     -> left_tool0 -> left_gripper_*
+        |     +-> right_arm_mount_link -> right_* (UR5e)
+        |     |     -> right_tool0 -> right_gripper_*
+        |     +-> head_link -> head_camera_link
+        |                        -> head_camera_optical_frame
+
+    该文件只描述机器人的运动学和惯性；Gazebo 与 ros2_control 相关内容
+    放在 bimanual_robot_gazebo.urdf.xacro 中。
+  -->
+
+  <xacro:arg name="safety_limits" default="false"/>
+
+  <!-- ===== 全局材质：组件里只按名字引用 ===== -->
+  <material name="chassis_blue">
+    <color rgba="0.08 0.32 0.68 1.0"/>
+  </material>
+  <material name="wheel_black">
+    <color rgba="0.03 0.03 0.03 1.0"/>
+  </material>
+  <material name="sensor_dark">
+    <color rgba="0.12 0.12 0.12 1.0"/>
+  </material>
+  <material name="caster_gray">
+    <color rgba="0.35 0.35 0.35 1.0"/>
+  </material>
+  <material name="torso_gray">
+    <color rgba="0.75 0.76 0.78 1.0"/>
+  </material>
+  <material name="head_white">
+    <color rgba="0.92 0.92 0.94 1.0"/>
+  </material>
+  <material name="gripper_dark">
+    <color rgba="0.14 0.14 0.16 1.0"/>
+  </material>
+  <material name="gripper_orange">
+    <color rgba="0.92 0.45 0.08 1.0"/>
+  </material>
+
+  <xacro:include filename="$(find ur_description)/urdf/ur_macro.xacro"/>
+  <xacro:include
+    filename="$(find bimanual_description)/urdf/common/inertia.xacro"/>
+  <xacro:include
+    filename="$(find bimanual_description)/urdf/components/bimanual_chassis.urdf.xacro"/>
+  <xacro:include
+    filename="$(find bimanual_description)/urdf/components/bimanual_torso.urdf.xacro"/>
+  <xacro:include
+    filename="$(find bimanual_description)/urdf/components/bimanual_gripper.urdf.xacro"/>
+
+  <!-- 地面投影坐标系，整棵运动学树的根。 -->
+  <link name="base_footprint"/>
+
+  <!-- ===== 底盘 / 躯干 / 头部 ===== -->
+  <xacro:bimanual_chassis/>
+  <xacro:bimanual_torso_column/>
+  <xacro:bimanual_arm_mount side="left" y_sign="1.0"/>
+  <xacro:bimanual_arm_mount side="right" y_sign="-1.0"/>
+  <xacro:bimanual_head/>
+
+  <!-- ===== 左右两套 UR5e =====
+       tf_prefix 用来区分两条运动学链：
+         left_shoulder_pan_joint ... left_tool0
+         right_shoulder_pan_joint ... right_tool0
+       两个机械臂的关节、link、控制器名称因此互不冲突。 -->
+  <xacro:ur_robot
+    name="left_ur5e"
+    tf_prefix="left_"
+    parent="left_arm_mount_link"
+    joint_limits_parameters_file="$(find ur_description)/config/ur5e/joint_limits.yaml"
+    kinematics_parameters_file="$(find ur_description)/config/ur5e/default_kinematics.yaml"
+    physical_parameters_file="$(find ur_description)/config/ur5e/physical_parameters.yaml"
+    visual_parameters_file="$(find ur_description)/config/ur5e/visual_parameters.yaml"
+    safety_limits="$(arg safety_limits)">
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </xacro:ur_robot>
+
+  <xacro:ur_robot
+    name="right_ur5e"
+    tf_prefix="right_"
+    parent="right_arm_mount_link"
+    joint_limits_parameters_file="$(find ur_description)/config/ur5e/joint_limits.yaml"
+    kinematics_parameters_file="$(find ur_description)/config/ur5e/default_kinematics.yaml"
+    physical_parameters_file="$(find ur_description)/config/ur5e/physical_parameters.yaml"
+    visual_parameters_file="$(find ur_description)/config/ur5e/visual_parameters.yaml"
+    safety_limits="$(arg safety_limits)">
+    <origin xyz="0 0 0" rpy="0 0 0"/>
+  </xacro:ur_robot>
+
+  <!-- ===== 左右平行夹爪 ===== -->
+  <xacro:bimanual_gripper parent="left_tool0" prefix="left_gripper_"/>
+  <xacro:bimanual_gripper parent="right_tool0" prefix="right_gripper_"/>
+
+</robot>

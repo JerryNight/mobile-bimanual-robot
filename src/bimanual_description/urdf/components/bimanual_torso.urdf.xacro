@@ -1,0 +1,210 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <!--
+    躯干、肩部安装座与固定头部相机组件。
+
+    第一版不做脖子云台：头部相机直接刚性固定在 head_link 上，
+    因此相机在 base_link 下的外参由 URDF 唯一确定，不需要额外标定。
+    以后要加脖子时，只需要把 torso_to_head 这个 fixed joint 换成
+    1~2 个 revolute joint，上层 TF 和感知代码不用改。
+  -->
+
+  <!-- ===== 躯干参数（m / kg） ===== -->
+  <xacro:property name="torso_length" value="0.30"/>
+  <xacro:property name="torso_width" value="0.26"/>
+  <xacro:property name="torso_height" value="0.80"/>
+  <xacro:property name="torso_mass" value="18.0"/>
+  <!-- 躯干中心在 base_link 下 z 方向的位置。 -->
+  <xacro:property name="torso_z_offset"
+      value="${base_box_height / 2.0 + torso_height / 2.0}"/>
+
+  <!-- ===== 肩部安装位参数 ===== -->
+  <xacro:property name="shoulder_y_offset" value="0.20"/>
+  <!-- 肩关节高度：让出躯干顶部一段给头部。 -->
+  <xacro:property name="shoulder_z_offset"
+      value="${base_box_height / 2.0 + torso_height - 0.12}"/>
+  <xacro:property name="arm_mount_length" value="0.12"/>
+  <xacro:property name="arm_mount_width" value="0.10"/>
+  <xacro:property name="arm_mount_height" value="0.12"/>
+  <xacro:property name="arm_mount_mass" value="0.50"/>
+
+  <!-- ===== 头部与相机参数 ===== -->
+  <xacro:property name="head_length" value="0.12"/>
+  <xacro:property name="head_width" value="0.16"/>
+  <xacro:property name="head_height" value="0.11"/>
+  <xacro:property name="head_mass" value="1.20"/>
+  <xacro:property name="head_x_offset" value="0.09"/>
+  <xacro:property name="head_z_offset"
+      value="${base_box_height / 2.0 + torso_height + head_height / 2.0}"/>
+
+  <xacro:property name="head_camera_length" value="0.03"/>
+  <xacro:property name="head_camera_width" value="0.08"/>
+  <xacro:property name="head_camera_height" value="0.03"/>
+  <xacro:property name="head_camera_mass" value="0.08"/>
+  <!-- 相机向下俯一点，让桌面工作区落在图像下半部分，留出前向视野。 -->
+  <xacro:property name="head_camera_pitch" value="0.30"/>
+  <xacro:property name="head_camera_dz" value="-0.02"/>
+
+  <!-- 一侧肩部安装座：UR5e 的基座固定在这个 link 上。 -->
+  <xacro:macro name="bimanual_arm_mount" params="side y_sign">
+    <link name="${side}_arm_mount_link">
+      <visual>
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+        <geometry>
+          <box size="${arm_mount_length} ${arm_mount_width} ${arm_mount_height}"/>
+        </geometry>
+        <material name="torso_gray"/>
+      </visual>
+      <collision>
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+        <geometry>
+          <box size="${arm_mount_length} ${arm_mount_width} ${arm_mount_height}"/>
+        </geometry>
+      </collision>
+      <xacro:box_inertia
+        mass="${arm_mount_mass}"
+        x="${arm_mount_length}"
+        y="${arm_mount_width}"
+        z="${arm_mount_height}"/>
+    </link>
+
+    <joint name="${side}_arm_mount_joint" type="fixed">
+      <parent link="torso_link"/>
+      <child link="${side}_arm_mount_link"/>
+      <origin
+        xyz="0 ${y_sign * shoulder_y_offset} ${shoulder_z_offset - torso_z_offset}"
+        rpy="0 0 0"/>
+    </joint>
+  </xacro:macro>
+
+  <!-- 躯干立柱本体。 -->
+  <xacro:macro name="bimanual_torso_column">
+    <link name="torso_link">
+      <visual>
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+        <geometry>
+          <box size="${torso_length} ${torso_width} ${torso_height}"/>
+        </geometry>
+        <material name="torso_gray"/>
+      </visual>
+      <collision>
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+        <geometry>
+          <box size="${torso_length} ${torso_width} ${torso_height}"/>
+        </geometry>
+      </collision>
+      <xacro:box_inertia
+        mass="${torso_mass}"
+        x="${torso_length}"
+        y="${torso_width}"
+        z="${torso_height}"/>
+    </link>
+
+    <joint name="base_to_torso" type="fixed">
+      <parent link="base_link"/>
+      <child link="torso_link"/>
+      <origin xyz="0 0 ${torso_z_offset}" rpy="0 0 0"/>
+    </joint>
+  </xacro:macro>
+
+  <!-- 头部 + 固定 RGB-D 相机。 -->
+  <xacro:macro name="bimanual_head">
+    <link name="head_link">
+      <visual>
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+        <geometry>
+          <box size="${head_length} ${head_width} ${head_height}"/>
+        </geometry>
+        <material name="head_white"/>
+      </visual>
+      <collision>
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+        <geometry>
+          <box size="${head_length} ${head_width} ${head_height}"/>
+        </geometry>
+      </collision>
+      <xacro:box_inertia
+        mass="${head_mass}"
+        x="${head_length}"
+        y="${head_width}"
+        z="${head_height}"/>
+    </link>
+
+    <joint name="torso_to_head" type="fixed">
+      <parent link="torso_link"/>
+      <child link="head_link"/>
+      <origin
+        xyz="${head_x_offset} 0 ${head_z_offset - torso_z_offset}"
+        rpy="0 0 0"/>
+    </joint>
+
+    <!-- 相机本体：+X 为光轴方向，通过 pitch 略微朝下。 -->
+    <link name="head_camera_link">
+      <!--
+        相机外壳往 -x 方向退半个长度，让 link 原点正好落在镜头平面上：
+        传感器就装在 link 原点，这样相机不会拍到自己的外壳
+        （否则画面底部会出现一条 4 cm 处的自遮挡条带）。
+      -->
+      <visual>
+        <origin xyz="${-head_camera_length / 2.0} 0 0" rpy="0 0 0"/>
+        <geometry>
+          <box size="${head_camera_length} ${head_camera_width} ${head_camera_height}"/>
+        </geometry>
+        <material name="sensor_dark"/>
+      </visual>
+      <collision>
+        <origin xyz="${-head_camera_length / 2.0} 0 0" rpy="0 0 0"/>
+        <geometry>
+          <box size="${head_camera_length} ${head_camera_width} ${head_camera_height}"/>
+        </geometry>
+      </collision>
+      <xacro:box_inertia
+        mass="${head_camera_mass}"
+        x="${head_camera_length}"
+        y="${head_camera_width}"
+        z="${head_camera_height}"/>
+    </link>
+
+    <joint name="head_to_camera" type="fixed">
+      <parent link="head_link"/>
+      <child link="head_camera_link"/>
+      <origin
+        xyz="${head_length / 2.0 + head_camera_length / 2.0} 0 ${head_camera_dz}"
+        rpy="0 ${head_camera_pitch} 0"/>
+    </joint>
+
+    <!-- ROS 图像使用 z 向前、x 向右、y 向下的光学坐标系。 -->
+    <link name="head_camera_optical_frame"/>
+    <joint name="head_camera_optical_joint" type="fixed">
+      <parent link="head_camera_link"/>
+      <child link="head_camera_optical_frame"/>
+      <origin xyz="0 0 0" rpy="-1.5708 0 -1.5708"/>
+    </joint>
+
+    <!-- Gazebo RGB-D 传感器：rgbd_camera 类型会派生 image / depth_image /
+         camera_info / points 四个话题。 -->
+    <gazebo reference="head_camera_link">
+      <sensor name="head_rgbd_camera" type="rgbd_camera">
+        <always_on>true</always_on>
+        <update_rate>10</update_rate>
+        <visualize>true</visualize>
+        <gz_frame_id>head_camera_optical_frame</gz_frame_id>
+        <topic>head_camera</topic>
+        <camera name="head_camera">
+          <horizontal_fov>1.047</horizontal_fov>
+          <image>
+            <width>640</width>
+            <height>480</height>
+            <format>R8G8B8</format>
+          </image>
+          <clip>
+            <near>0.05</near>
+            <far>6.0</far>
+          </clip>
+        </camera>
+      </sensor>
+    </gazebo>
+  </xacro:macro>
+
+</robot>

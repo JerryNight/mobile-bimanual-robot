@@ -1,0 +1,125 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <!--
+    简化平行夹爪（沿用固定底座项目的几何与惯性参数）。
+
+    两指沿局部 x 轴反向移动，由两个独立 prismatic joint 驱动；
+    不使用 mimic joint，因为 Gazebo/DART 对 mimic 支持不稳定。
+    底座只保留显示几何，不添加碰撞体，避免 DART 把手指运动区域锁死。
+
+    parent = 机械臂末端 link（left_tool0 / right_tool0）
+    prefix = 关节与 link 前缀（left_gripper_ / right_gripper_）
+  -->
+  <xacro:macro name="bimanual_gripper" params="parent prefix">
+    <link name="${prefix}base_link">
+      <visual>
+        <geometry>
+          <box size="0.02 0.06 0.03"/>
+        </geometry>
+        <material name="gripper_dark"/>
+      </visual>
+      <visual name="mount_visual">
+        <origin xyz="0 0 -0.040"/>
+        <geometry>
+          <box size="0.030 0.030 0.080"/>
+        </geometry>
+        <material name="gripper_dark"/>
+      </visual>
+      <inertial>
+        <mass value="0.35"/>
+        <inertia
+          ixx="0.00013125"
+          ixy="0"
+          ixz="0"
+          iyy="0.00003792"
+          iyz="0"
+          izz="0.00011667"/>
+      </inertial>
+    </link>
+
+    <joint name="${prefix}tool_to_base_joint" type="fixed">
+      <parent link="${parent}"/>
+      <child link="${prefix}base_link"/>
+      <origin xyz="0 0 0.080" rpy="0 0 0"/>
+    </joint>
+
+    <link name="${prefix}left_finger_link">
+      <visual>
+        <origin xyz="0 0 0.045"/>
+        <geometry>
+          <!-- 5 cm 宽手指面可以覆盖方块整个侧面，增大接触面积。 -->
+          <box size="0.012 0.050 0.080"/>
+        </geometry>
+        <material name="gripper_orange"/>
+      </visual>
+      <collision>
+        <origin xyz="0 0 0.045"/>
+        <geometry>
+          <box size="0.012 0.050 0.080"/>
+        </geometry>
+      </collision>
+      <inertial>
+        <mass value="0.08"/>
+        <inertia
+          ixx="0.00004867"
+          ixy="0"
+          ixz="0"
+          iyy="0.00004363"
+          iyz="0"
+          izz="0.00000696"/>
+      </inertial>
+    </link>
+
+    <joint name="${prefix}left_finger_joint" type="prismatic">
+      <parent link="${prefix}base_link"/>
+      <child link="${prefix}left_finger_link"/>
+      <origin xyz="-0.020 0 0.020" rpy="0 0 0"/>
+      <axis xyz="-1 0 0"/>
+      <limit lower="-0.005" upper="0.035" effort="20.0" velocity="0.05"/>
+    </joint>
+
+    <link name="${prefix}right_finger_link">
+      <visual>
+        <origin xyz="0 0 0.045"/>
+        <geometry>
+          <box size="0.012 0.050 0.080"/>
+        </geometry>
+        <material name="gripper_orange"/>
+      </visual>
+      <collision>
+        <origin xyz="0 0 0.045"/>
+        <geometry>
+          <box size="0.012 0.050 0.080"/>
+        </geometry>
+      </collision>
+      <inertial>
+        <mass value="0.08"/>
+        <inertia
+          ixx="0.00004867"
+          ixy="0"
+          ixz="0"
+          iyy="0.00004363"
+          iyz="0"
+          izz="0.00000696"/>
+      </inertial>
+    </link>
+
+    <joint name="${prefix}right_finger_joint" type="prismatic">
+      <parent link="${prefix}base_link"/>
+      <child link="${prefix}right_finger_link"/>
+      <origin xyz="0.020 0 0.020" rpy="0 0 0"/>
+      <axis xyz="1 0 0"/>
+      <limit lower="-0.005" upper="0.035" effort="20.0" velocity="0.05"/>
+    </joint>
+
+    <!-- 抓取参考点：后续视觉抓取的任务坐标系。 -->
+    <link name="${prefix}tcp"/>
+    <joint name="${prefix}tcp_joint" type="fixed">
+      <parent link="${prefix}base_link"/>
+      <child link="${prefix}tcp"/>
+      <origin xyz="0 0 0.075" rpy="0 0 0"/>
+    </joint>
+  </xacro:macro>
+
+</robot>

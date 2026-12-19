@@ -1,0 +1,54 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <!--
+    常用几何体的主惯性矩宏。
+    所有宏都假设几何中心与 link 原点重合、主惯性轴与 link 坐标轴一致。
+  -->
+
+  <!-- 长方体：Ixx = m(y^2+z^2)/12，Iyy = m(x^2+z^2)/12，Izz = m(x^2+y^2)/12 -->
+  <xacro:macro name="box_inertia" params="mass x y z">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="${mass}"/>
+      <inertia
+        ixx="${mass * (y*y + z*z) / 12.0}"
+        ixy="0"
+        ixz="0"
+        iyy="${mass * (x*x + z*z) / 12.0}"
+        iyz="0"
+        izz="${mass * (x*x + y*y) / 12.0}"/>
+    </inertial>
+  </xacro:macro>
+
+  <!-- 实心球体：I = 2/5 m r^2 -->
+  <xacro:macro name="sphere_inertia" params="mass radius">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="${mass}"/>
+      <inertia
+        ixx="${0.4 * mass * radius * radius}"
+        ixy="0"
+        ixz="0"
+        iyy="${0.4 * mass * radius * radius}"
+        iyz="0"
+        izz="${0.4 * mass * radius * radius}"/>
+    </inertial>
+  </xacro:macro>
+
+  <!-- 实心圆柱（轴向为 z）：Izz = m r^2 / 2，Ixx = Iyy = m(3r^2+L^2)/12 -->
+  <xacro:macro name="cylinder_inertia" params="mass radius length">
+    <inertial>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
+      <mass value="${mass}"/>
+      <inertia
+        ixx="${mass * (3.0*radius*radius + length*length) / 12.0}"
+        ixy="0"
+        ixz="0"
+        iyy="${mass * (3.0*radius*radius + length*length) / 12.0}"
+        iyz="0"
+        izz="${mass * radius * radius / 2.0}"/>
+    </inertial>
+  </xacro:macro>
+
+</robot>

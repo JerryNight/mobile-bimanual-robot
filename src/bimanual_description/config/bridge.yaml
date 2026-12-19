@@ -1,0 +1,60 @@
+# ros_gz_bridge 配置文件。
+#
+# frame_id 在这里显式覆盖为 URDF 中的坐标系名字，避免 Gazebo 自动生成的
+# 带模型前缀的 scoped frame 混进 TF 树。
+
+- ros_topic_name: "/clock"
+  gz_topic_name: "/clock"
+  ros_type_name: "rosgraph_msgs/msg/Clock"
+  gz_type_name: "gz.msgs.Clock"
+  direction: GZ_TO_ROS
+
+# 底盘二维激光雷达。
+- ros_topic_name: "/scan"
+  gz_topic_name: "/scan"
+  ros_type_name: "sensor_msgs/msg/LaserScan"
+  gz_type_name: "gz.msgs.LaserScan"
+  direction: GZ_TO_ROS
+  qos_profile: SENSOR_DATA
+  frame_id: "lidar_link"
+
+# 头部 RGB-D 相机。rgbd_camera 传感器会派生 image / depth_image /
+# camera_info / points 四个话题。
+- ros_topic_name: "/head_camera/image"
+  gz_topic_name: "/head_camera/image"
+  ros_type_name: "sensor_msgs/msg/Image"
+  gz_type_name: "gz.msgs.Image"
+  direction: GZ_TO_ROS
+  qos_profile: SENSOR_DATA
+  frame_id: "head_camera_optical_frame"
+
+- ros_topic_name: "/head_camera/depth_image"
+  gz_topic_name: "/head_camera/depth_image"
+  ros_type_name: "sensor_msgs/msg/Image"
+  gz_type_name: "gz.msgs.Image"
+  direction: GZ_TO_ROS
+  qos_profile: SENSOR_DATA
+  frame_id: "head_camera_optical_frame"
+
+- ros_topic_name: "/head_camera/camera_info"
+  gz_topic_name: "/head_camera/camera_info"
+  ros_type_name: "sensor_msgs/msg/CameraInfo"
+  gz_type_name: "gz.msgs.CameraInfo"
+  direction: GZ_TO_ROS
+  qos_profile: SENSOR_DATA
+  frame_id: "head_camera_optical_frame"
+
+- ros_topic_name: "/head_camera/points"
+  gz_topic_name: "/head_camera/points"
+  ros_type_name: "sensor_msgs/msg/PointCloud2"
+  gz_type_name: "gz.msgs.PointCloudPacked"
+  direction: GZ_TO_ROS
+  qos_profile: SENSOR_DATA
+  frame_id: "head_camera_optical_frame"
+
+# 仿真真值位姿：只用于评估与自动化测试，不参与 TF 或导航。
+- ros_topic_name: "/ground_truth/model_pose"
+  gz_topic_name: "/ground_truth/model_pose"
+  ros_type_name: "geometry_msgs/msg/PoseStamped"
+  gz_type_name: "gz.msgs.Pose"
+  direction: GZ_TO_ROS
