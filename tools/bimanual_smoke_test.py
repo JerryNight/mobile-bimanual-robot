@@ -328,7 +328,8 @@ def main():
         node.spin_for(0.5)
         before = node.odom.pose.pose.position if node.odom else None
         command = Twist()
-        command.linear.x = 0.2
+        # 向后倒 0.4 m：默认出生点在餐桌工位，朝前会撞桌子
+        command.linear.x = -0.2
         for _ in range(40):
             node.cmd_vel_publisher.publish(command)
             node.spin_for(0.05)
@@ -353,7 +354,7 @@ def main():
             transform = node._tf_buffer.lookup_transform(
                 "odom", "base_link", rclpy.time.Time()
             )
-            ok = transform.transform.translation.x > 0.1
+            ok = abs(transform.transform.translation.x) > 0.1
             detail = f"base_link x={transform.transform.translation.x:.3f}"
         except Exception as error:  # noqa: BLE001
             ok = False

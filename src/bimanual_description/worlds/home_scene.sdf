@@ -1,0 +1,261 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <!--
+    第 23 课：两室家庭场景 = 客厅/餐厅 + 厨房。
+
+    坐标约定（世界坐标系，z 向上）：
+      室内净空 x ∈ [-4.5, 4.5]，y ∈ [-3.0, 3.0]，净高 2.6 m。
+      分隔墙在 x = 0，门洞 y ∈ [-0.6, 0.6]（宽 1.2 m）→ 方便 0.64 x 0.52 m 的车通过。
+
+    客厅/餐厅（x < 0，4.5 x 6 m）：
+      餐桌（fuel_table 缩放 0.8，桌面高 0.808 m）在 (-3.0, 1.2)，长边沿 y；
+      桌上 3 件可抓物体（红方块/蓝方块/绿圆柱）+ 收纳筐；
+      两把椅子、沙发靠墙。
+
+    厨房（x > 0，4.5 x 6 m）：
+      厨房台面（fuel_counter，实际台面高 0.74 m）靠东墙 (4.12, -1.35)；
+      水槽、白色橱柜、冰箱、金属柜靠北墙；
+      台面上 3 件可抓物体（易拉罐/绿圆柱/蓝方块）。
+
+    两个工位（供后续课程使用）：
+      工位 A 餐桌：机器人 (-2.20, 1.20)  朝向 -x（yaw = pi）
+      工位 B 台面：机器人 ( 3.25, -1.35) 朝向 +x（yaw = 0）
+
+    家具全部是 static，不参与物理计算；可抓物体和收纳筐来自同目录的
+    models/，其中收纳筐设为 static（固定容器）。
+  -->
+  <world name="home_scene">
+
+    <physics name="2ms" type="ignored">
+      <max_step_size>0.002</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system" name="gz::sim::systems::Physics"/>
+    <plugin filename="gz-sim-user-commands-system" name="gz::sim::systems::UserCommands"/>
+    <plugin filename="gz-sim-scene-broadcaster-system" name="gz::sim::systems::SceneBroadcaster"/>
+    <plugin filename="gz-sim-contact-system" name="gz::sim::systems::Contact"/>
+    <plugin filename="gz-sim-sensors-system" name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+
+    <gravity>0 0 -9.8</gravity>
+
+    <scene>
+      <ambient>0.55 0.55 0.55 1</ambient>
+      <background>0.75 0.75 0.75 1</background>
+      <shadows>true</shadows>
+    </scene>
+
+    <light type="directional" name="sun">
+      <cast_shadows>true</cast_shadows>
+      <pose>0 0 10 0 0 0</pose>
+      <diffuse>0.7 0.7 0.7 1</diffuse>
+      <specular>0.2 0.2 0.2 1</specular>
+      <direction>-0.4 0.2 -1.0</direction>
+    </light>
+
+    <!-- 室内补光（客厅 + 厨房各一盏），让头部相机看得清桌面 -->
+    <light type="point" name="light_living">
+      <pose>-2.4 0.6 2.35 0 0 0</pose>
+      <diffuse>0.7 0.7 0.65 1</diffuse>
+      <specular>0.1 0.1 0.1 1</specular>
+      <attenuation><range>8.0</range><constant>0.3</constant><linear>0.05</linear><quadratic>0.01</quadratic></attenuation>
+    </light>
+    <light type="point" name="light_kitchen">
+      <pose>2.6 -1.0 2.35 0 0 0</pose>
+      <diffuse>0.7 0.7 0.65 1</diffuse>
+      <specular>0.1 0.1 0.1 1</specular>
+      <attenuation><range>8.0</range><constant>0.3</constant><linear>0.05</linear><quadratic>0.01</quadratic></attenuation>
+    </light>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision">
+          <geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry>
+        </collision>
+        <visual name="visual">
+          <geometry><plane><normal>0 0 1</normal><size>20 20</size></plane></geometry>
+          <material>
+            <ambient>0.62 0.62 0.62 1</ambient>
+            <diffuse>0.72 0.72 0.72 1</diffuse>
+          </material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ================= 墙体 ================= -->
+    <model name="walls">
+      <static>true</static>
+      <link name="link">
+
+        <collision name="west">
+          <pose>-4.58 0 1.3 0 0 0</pose>
+          <geometry><box><size>0.16 6.32 2.6</size></box></geometry>
+        </collision>
+        <visual name="west_v">
+          <pose>-4.58 0 1.3 0 0 0</pose>
+          <geometry><box><size>0.16 6.32 2.6</size></box></geometry>
+          <material><ambient>0.85 0.82 0.78 1</ambient><diffuse>0.88 0.85 0.80 1</diffuse></material>
+        </visual>
+
+        <collision name="east">
+          <pose>4.58 0 1.3 0 0 0</pose>
+          <geometry><box><size>0.16 6.32 2.6</size></box></geometry>
+        </collision>
+        <visual name="east_v">
+          <pose>4.58 0 1.3 0 0 0</pose>
+          <geometry><box><size>0.16 6.32 2.6</size></box></geometry>
+          <material><ambient>0.85 0.82 0.78 1</ambient><diffuse>0.88 0.85 0.80 1</diffuse></material>
+        </visual>
+
+        <collision name="south">
+          <pose>0 -3.08 1.3 0 0 0</pose>
+          <geometry><box><size>9.32 0.16 2.6</size></box></geometry>
+        </collision>
+        <visual name="south_v">
+          <pose>0 -3.08 1.3 0 0 0</pose>
+          <geometry><box><size>9.32 0.16 2.6</size></box></geometry>
+          <material><ambient>0.85 0.82 0.78 1</ambient><diffuse>0.88 0.85 0.80 1</diffuse></material>
+        </visual>
+
+        <collision name="north">
+          <pose>0 3.08 1.3 0 0 0</pose>
+          <geometry><box><size>9.32 0.16 2.6</size></box></geometry>
+        </collision>
+        <visual name="north_v">
+          <pose>0 3.08 1.3 0 0 0</pose>
+          <geometry><box><size>9.32 0.16 2.6</size></box></geometry>
+          <material><ambient>0.85 0.82 0.78 1</ambient><diffuse>0.88 0.85 0.80 1</diffuse></material>
+        </visual>
+
+        <!-- 分隔墙（x = 0），门洞 y ∈ [-0.6, 0.6] -->
+        <collision name="divider_south">
+          <pose>0 -1.8 1.3 0 0 0</pose>
+          <geometry><box><size>0.12 2.4 2.6</size></box></geometry>
+        </collision>
+        <visual name="divider_south_v">
+          <pose>0 -1.8 1.3 0 0 0</pose>
+          <geometry><box><size>0.12 2.4 2.6</size></box></geometry>
+          <material><ambient>0.82 0.80 0.76 1</ambient><diffuse>0.86 0.84 0.80 1</diffuse></material>
+        </visual>
+
+        <collision name="divider_north">
+          <pose>0 1.8 1.3 0 0 0</pose>
+          <geometry><box><size>0.12 2.4 2.6</size></box></geometry>
+        </collision>
+        <visual name="divider_north_v">
+          <pose>0 1.8 1.3 0 0 0</pose>
+          <geometry><box><size>0.12 2.4 2.6</size></box></geometry>
+          <material><ambient>0.82 0.80 0.76 1</ambient><diffuse>0.86 0.84 0.80 1</diffuse></material>
+        </visual>
+
+        <collision name="divider_lintel">
+          <pose>0 0 2.35 0 0 0</pose>
+          <geometry><box><size>0.12 1.2 0.5</size></box></geometry>
+        </collision>
+        <visual name="divider_lintel_v">
+          <pose>0 0 2.35 0 0 0</pose>
+          <geometry><box><size>0.12 1.2 0.5</size></box></geometry>
+          <material><ambient>0.82 0.80 0.76 1</ambient><diffuse>0.86 0.84 0.80 1</diffuse></material>
+        </visual>
+      </link>
+    </model>
+
+    <!-- ============ 客厅 / 餐厅（x < 0） ============ -->
+
+    <!-- 餐桌：由 fuel_table 按 0.8 重做的本地模型（1.2 x 0.64，桌面高 0.812 m）；
+         绕 z 转 90°，长边沿 y。gz sim 不支持 <include><scale>，所以缩放直接写进模型。 -->
+    <include>
+      <uri>model://dining_table</uri>
+      <name>dining_table</name>
+      <pose>-3.15 1.2 0 0 0 1.5707963</pose>
+    </include>
+
+    <include>
+      <uri>model://fuel_chair</uri>
+      <name>chair_west</name>
+      <pose>-3.62 1.2 0 0 0 1.5707963</pose>
+    </include>
+    <include>
+      <uri>model://fuel_chair</uri>
+      <name>chair_south</name>
+      <pose>-3.0 0.40 0 0 0 3.14159</pose>
+    </include>
+
+    <include>
+      <uri>model://fuel_sofa</uri>
+      <name>sofa</name>
+      <pose>-3.93 -1.60 0 0 0 0</pose>
+    </include>
+
+    <!-- 桌上：3 件可抓物体 + 收纳筐（收纳筐 static，开口盒子） -->
+    <include>
+      <uri>model://red_cube</uri>
+      <name>living_red_cube</name>
+      <pose>-2.93 1.00 0.837 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://blue_cube</uri>
+      <name>living_blue_cube</name>
+      <pose>-2.93 1.12 0.837 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://green_cylinder</uri>
+      <name>living_green_cylinder</name>
+      <pose>-2.93 1.24 0.847 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://basket</uri>
+      <name>basket_living</name>
+      <pose>-3.01 1.52 0.812 0 0 1.5707963</pose>
+    </include>
+
+    <!-- ============ 厨房（x > 0） ============ -->
+
+    <include>
+      <uri>model://fuel_counter</uri>
+      <name>kitchen_counter</name>
+      <pose>4.12 -1.35 0 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://fuel_sink</uri>
+      <name>kitchen_sink</name>
+      <pose>4.10 0.25 0 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://fuel_whitecabinet</uri>
+      <name>kitchen_whitecabinet</name>
+      <pose>1.60 2.72 0 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://fuel_fridge</uri>
+      <name>kitchen_fridge</name>
+      <pose>0.70 2.66 0 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://fuel_metalcabinet</uri>
+      <name>kitchen_metalcabinet</name>
+      <pose>3.10 2.72 0 0 0 0</pose>
+    </include>
+
+    <!-- 台面上：3 件可抓物体（KitchenCountertop 的实际工作台面高 0.74 m） -->
+    <include>
+      <uri>model://obj_can</uri>
+      <name>kitchen_can</name>
+      <pose>3.90 -1.55 0.80 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://green_cylinder</uri>
+      <name>kitchen_green_cylinder</name>
+      <pose>3.90 -1.35 0.775 0 0 0</pose>
+    </include>
+    <include>
+      <uri>model://blue_cube</uri>
+      <name>kitchen_blue_cube</name>
+      <pose>3.90 -1.15 0.765 0 0 0</pose>
+    </include>
+
+  </world>
+</sdf>

@@ -1,0 +1,58 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <!-- 收纳筐：开口盒子，static 便于作为固定的任务目标容器（0.30 x 0.22 x 0.12 m） -->
+  <model name="basket">
+    <static>true</static>
+    <link name="link">
+      <visual name="bottom">
+        <pose>0 0 0.005 0 0 0</pose>
+        <geometry><box><size>0.30 0.22 0.01</size></box></geometry>
+        <material><ambient>0.55 0.35 0.15 1</ambient><diffuse>0.55 0.35 0.15 1</diffuse></material>
+      </visual>
+      <collision name="bottom_col">
+        <pose>0 0 0.005 0 0 0</pose>
+        <geometry><box><size>0.30 0.22 0.01</size></box></geometry>
+      </collision>
+
+      <visual name="wall_px">
+        <pose>0.145 0 0.06 0 0 0</pose>
+        <geometry><box><size>0.01 0.22 0.12</size></box></geometry>
+        <material><ambient>0.55 0.35 0.15 1</ambient><diffuse>0.55 0.35 0.15 1</diffuse></material>
+      </visual>
+      <collision name="wall_px_col">
+        <pose>0.145 0 0.06 0 0 0</pose>
+        <geometry><box><size>0.01 0.22 0.12</size></box></geometry>
+      </collision>
+
+      <visual name="wall_nx">
+        <pose>-0.145 0 0.06 0 0 0</pose>
+        <geometry><box><size>0.01 0.22 0.12</size></box></geometry>
+        <material><ambient>0.55 0.35 0.15 1</ambient><diffuse>0.55 0.35 0.15 1</diffuse></material>
+      </visual>
+      <collision name="wall_nx_col">
+        <pose>-0.145 0 0.06 0 0 0</pose>
+        <geometry><box><size>0.01 0.22 0.12</size></box></geometry>
+      </collision>
+
+      <visual name="wall_py">
+        <pose>0 0.105 0.06 0 0 0</pose>
+        <geometry><box><size>0.30 0.01 0.12</size></box></geometry>
+        <material><ambient>0.55 0.35 0.15 1</ambient><diffuse>0.55 0.35 0.15 1</diffuse></material>
+      </visual>
+      <collision name="wall_py_col">
+        <pose>0 0.105 0.06 0 0 0</pose>
+        <geometry><box><size>0.30 0.01 0.12</size></box></geometry>
+      </collision>
+
+      <visual name="wall_ny">
+        <pose>0 -0.105 0.06 0 0 0</pose>
+        <geometry><box><size>0.30 0.01 0.12</size></box></geometry>
+        <material><ambient>0.55 0.35 0.15 1</ambient><diffuse>0.55 0.35 0.15 1</diffuse></material>
+      </visual>
+      <collision name="wall_ny_col">
+        <pose>0 -0.105 0.06 0 0 0</pose>
+        <geometry><box><size>0.30 0.01 0.12</size></box></geometry>
+      </collision>
+    </link>
+  </model>
+</sdf>

@@ -6,6 +6,7 @@ import uuid
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
+    AppendEnvironmentVariable,
     DeclareLaunchArgument,
     ExecuteProcess,
     LogInfo,
@@ -15,7 +16,7 @@ from launch.actions import (
 )
 from launch.conditions import IfCondition, UnlessCondition
 from launch.event_handlers import OnProcessExit
-from launch.substitutions import Command, LaunchConfiguration
+from launch.substitutions import Command, LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
@@ -46,7 +47,11 @@ def generate_launch_description():
     xacro_file = os.path.join(
         package_share, 'urdf', 'bimanual_robot_gazebo.urdf.xacro'
     )
-    world_file = os.path.join(package_share, 'worlds', 'bimanual_ground.sdf')
+    models_dir = os.path.join(package_share, 'models')
+    # 世界文件名由 launch 参数 world 指定（位于包的 worlds/ 目录）
+    world_file = PathJoinSubstitution(
+        [package_share, 'worlds', LaunchConfiguration('world')]
+    )
     bridge_file = os.path.join(package_share, 'config', 'bridge.yaml')
     controllers_file = os.path.join(
         package_share, 'config', 'controllers.yaml'
@@ -115,9 +120,10 @@ def generate_launch_description():
         arguments=[
             '-topic', '/robot_description',
             '-name', 'bimanual_robot',
-            '-x', '0.0',
-            '-y', '0.0',
+            '-x', LaunchConfiguration('spawn_x'),
+            '-y', LaunchConfiguration('spawn_y'),
             '-z', '0.02',
+            '-Y', LaunchConfiguration('spawn_yaw'),
         ],
         output='screen',
     )
@@ -238,6 +244,31 @@ def generate_launch_description():
             'rviz',
             default_value='false',
             description='Whether to start RViz.',
+        ),
+        DeclareLaunchArgument(
+            'world',
+            default_value='home_scene.sdf',
+            description='World file name inside bimanual_description/worlds.',
+        ),
+        DeclareLaunchArgument(
+            'spawn_x',
+            default_value='-2.20',
+            description='Spawn x of the robot (default: table station).',
+        ),
+        DeclareLaunchArgument(
+            'spawn_y',
+            default_value='1.20',
+            description='Spawn y of the robot (default: table station).',
+        ),
+        DeclareLaunchArgument(
+            'spawn_yaw',
+            default_value='3.14159265',
+            description='Spawn yaw of the robot in radians.',
+        ),
+        # 让 gz sim 能找到 model:// 形式的本地模型（Fuel 家具 + 自建物体）
+        AppendEnvironmentVariable(
+            name='GZ_SIM_RESOURCE_PATH',
+            value=models_dir,
         ),
         gz_sim,
         gz_sim_headless,

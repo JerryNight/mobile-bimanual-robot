@@ -212,3 +212,68 @@ SMOKE_TEST: PASSED（left/right arm_stow max_error = 0.0000 rad）
 colcon test: 10 tests, 0 errors, 0 failures
 ground_truth: x=0.440, y≈0, z≈0, 四元数≈(0,0,0,1)
 ```
+
+## 8. 家庭场景（第 23 课）：客厅餐桌 + 厨房
+
+`worlds/home_scene.sdf`，室内净空 x ∈ [-4.5, 4.5]、y ∈ [-3.0, 3.0]、净高 2.6 m，
+中间 x = 0 有一堵分隔墙，**门洞 y ∈ [-0.6, 0.6]（1.2 m 宽）**。
+
+```text
+客厅/餐厅（x < 0）                     厨房（x > 0）
+  餐桌 dining_table（1.2 x 0.64，桌高 0.812）    台面 fuel_counter（0.74 x 2.29，台面高 0.74）
+  两把椅子 fuel_chair                              水槽 fuel_sink
+  沙发 fuel_sofa                                   白柜 fuel_whitecabinet / 冰箱 fuel_fridge
+  桌上：red_cube / blue_cube / green_cylinder       金属柜 fuel_metalcabinet
+        + 收纳筐 basket_living（static）            台面上：obj_can / green_cylinder / blue_cube
+```
+
+### 工位
+
+| 工位 | 机器人位姿 | 朝向 | 桌面高度 |
+|---|---|---|---|
+| A 餐桌 | (-2.20, 1.20) | yaw = π（朝 -x） | 0.812 m |
+| B 台面 | ( 3.25, -1.35) | yaw = 0（朝 +x） | 0.74 m |
+
+### 启动
+
+```bash
+ros2 launch bimanual_description gazebo.launch.py gui:=true rviz:=true
+# 默认 world:=home_scene.sdf，默认出生点就是工位 A
+
+# 换世界 / 换出生点
+ros2 launch bimanual_description gazebo.launch.py world:=bimanual_ground.sdf
+ros2 launch bimanual_description gazebo.launch.py spawn_x:=3.25 spawn_y:=-1.35 spawn_yaw:=0.0
+```
+
+新增 launch 参数：`world`（worlds/ 下的文件名）、`spawn_x / spawn_y / spawn_yaw`；
+并通过 `AppendEnvironmentVariable` 把 `models/` 加进 `GZ_SIM_RESOURCE_PATH`，
+这样 `model://` 才能找到本地模型。
+
+### 模型来源
+
+| 目录 | 来源 | 说明 |
+|---|---|---|
+| `models/fuel_*` | Gazebo Fuel（CC0/CC-BY） | 8 个静态家具，已把网格 URI 改成本地相对路径 |
+| `models/dining_table` | 由 `fuel_table` 按 0.8 缩放后重写 | 见下面“踩坑 1” |
+| `models/{red_cube,blue_cube,green_cylinder,obj_can}` | 自建 | 动态物体，质量/摩擦已知 |
+| `models/basket` | 自建 | 开口收纳筐，static |
+
+### 踩坑记录
+
+1. **gz sim 不支持 `<include><scale>`**：写了 `<scale>0.8 0.8 0.8</scale>` 不生效，桌子还是
+   1.5×0.8、桌面 1.015 m，桌上的方块直接穿进桌面掉到地上。改成把缩放写进模型本身
+   （`models/dining_table`）。
+2. **Fuel 模型的“包围盒最大值”不是台面高度**：`KitchenCountertop` 的包围盒 z 到 1.008，
+   但真正的工作台面在 **0.74 m**（顶点直方图 z=0.75 有 800 个顶点），物体最初按 1.07 放，
+   结果掉到 0.74。
+3. **手臂摆到收拢姿态时会扫到桌子**：右臂从零位到 STOW 的关节空间插值途中，腕部
+   前伸到车体前方 0.45 m（零位 → STOW 的“绕远路”），而餐桌边缘当时离车中心 0.48 m，
+   被手臂扫到 → 整机被掀翻。把餐桌后移 0.15 m（中心 -3.0 → **-3.15**，边缘 0.63 m）
+   后彻底避开；同时把 STOW 的下发方式改成**左右同时**（`set_stow_pose.py`），
+   并在 smoke test 里把前进改成了**后退** 0.44 m（默认出生点在餐桌前）。
+4. 头部相机俯角 0.30 → **0.40 rad**：0.81 m 高的桌面在 0.5–0.7 m 距离上正好落在视野中下部。
+
+### 头部相机实测画面
+
+- 工位 A（见桌面上红/蓝方块、绿圆柱、收纳筐）
+- 工位 B（见台面上的蓝方块、绿圆柱、易拉罐和灶台）

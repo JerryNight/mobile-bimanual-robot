@@ -44,7 +44,7 @@
   <xacro:property name="head_camera_height" value="0.03"/>
   <xacro:property name="head_camera_mass" value="0.08"/>
   <!-- 相机向下俯一点，让桌面工作区落在图像下半部分，留出前向视野。 -->
-  <xacro:property name="head_camera_pitch" value="0.30"/>
+  <xacro:property name="head_camera_pitch" value="0.40"/>
   <xacro:property name="head_camera_dz" value="-0.02"/>
 
   <!-- 一侧肩部安装座：UR5e 的基座固定在这个 link 上。 -->
