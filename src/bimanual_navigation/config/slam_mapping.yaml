@@ -1,0 +1,72 @@
+# slam_toolbox（online async）建图参数 —— 第 28 课：用激光扫一张"真地图"。
+# 之前 tools/make_home_map.py 手画的那张是用 SDF 里的几何（家具=AABB）投影出来的，
+# 和激光实际看到的形状对不上 → AMCL 的 likelihood_field 会把位姿拉偏 0.37 m。
+slam_toolbox:
+  ros__parameters:
+    use_sim_time: true
+
+    # ---- 求解器 ----
+    solver_plugin: solver_plugins::CeresSolver
+    ceres_linear_solver: SPARSE_NORMAL_CHOLESKY
+    ceres_preconditioner: SCHUR_JACOBI
+    ceres_trust_strategy: LEVENBERG_MARQUARDT
+    ceres_dogleg_type: TRADITIONAL_DOGLEG
+    ceres_loss_function: None
+
+    # ---- 坐标系 ----
+    odom_frame: odom
+    map_frame: map
+    base_frame: base_footprint
+    scan_topic: /scan
+    mode: mapping
+    use_map_saver: true
+
+    # ---- 频率/分辨率 ----
+    transform_publish_period: 0.02
+    map_update_interval: 2.0
+    resolution: 0.05
+    throttle_scans: 1
+    minimum_time_interval: 0.2
+    transform_timeout: 0.5
+    tf_buffer_duration: 30.0
+    stack_size_to_use: 40000000
+    enable_interactive_mode: false
+
+    # ---- 激光 ----
+    # 雷达会看到自己的轮子（0.12~0.17 m 的自反射）→ 下界抬到 0.3
+    min_laser_range: 0.3
+    max_laser_range: 12.0
+
+    # ---- 扫描匹配 / 关键帧 ----
+    use_scan_matching: true
+    use_scan_barycenter: true
+    minimum_travel_distance: 0.2
+    minimum_travel_heading: 0.2
+    scan_buffer_size: 10
+    scan_buffer_maximum_scan_distance: 10.0
+    link_match_minimum_response_fine: 0.1
+    link_scan_maximum_distance: 1.5
+    loop_search_maximum_distance: 3.0
+    do_loop_closing: true
+    loop_match_minimum_chain_size: 10
+    loop_match_maximum_variance_coarse: 3.0
+    loop_match_minimum_response_coarse: 0.35
+    loop_match_minimum_response_fine: 0.45
+
+    # ---- 相关性扫描匹配（CSM）搜索空间 ----
+    correlation_search_space_dimension: 0.5
+    correlation_search_space_resolution: 0.01
+    correlation_search_space_smear_deviation: 0.1
+    loop_search_space_dimension: 8.0
+    loop_search_space_resolution: 0.05
+    loop_search_space_smear_deviation: 0.03
+
+    # ---- 惩罚项 ----
+    distance_variance_penalty: 0.5
+    angle_variance_penalty: 1.0
+    fine_search_angle_offset: 0.00349
+    coarse_search_angle_offset: 0.349
+    coarse_angle_resolution: 0.0349
+    minimum_angle_penalty: 0.9
+    minimum_distance_penalty: 0.5
+    use_response_expansion: true
