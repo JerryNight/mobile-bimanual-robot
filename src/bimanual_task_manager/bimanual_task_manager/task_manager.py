@@ -51,7 +51,7 @@ REACH_LEFT = 0.86   # 肩到目标的可达半径（UR5e 够得着约 0.85 m；�
 READY_LEFT = SEED_LEFT
 # 往收纳筐里放东西的落点（中心 x, y，TCP 高度固定 0.70）：筐内 0.21 x 0.29 m 的净空，
 # 一个方块占 5 cm —— 一次抓多个时轮着放，不然第二个会和第一个撞（曾经 PLACE 只走 50%）
-BASKET_DROPS = [(0.78, 0.43), (0.75, 0.37), (0.81, 0.49), (0.74, 0.49), (0.82, 0.37)]
+BASKET_DROPS = [(0.78, 0.43), (0.75, 0.37), (0.74, 0.49), (0.76, 0.46), (0.77, 0.49)]   # 都在左臂 IK 能解的范围内（(0.81,0.49)/(0.82,0.37) 解不出来，换掉了）
 # 收纳筐在 base_link 下的开口范围（已经放进筐里的东西不要再当目标）
 BASKET_ZONE = (0.66, 0.90, 0.27, 0.59)
 
@@ -193,6 +193,70 @@ class TaskManager(MoveItTask):
                 candidates.sort(key=lambda c: c[0])
                 _, side, item = candidates[0]
                 return (side, item)
+        return None
+
+    def rotate_base(self, delta_yaw, timeout=20.0):
+        """原地转 delta_yaw 弧度（用 odom 的 yaw 闭环）。只用于"没看到目标时扫一眼"。"""
+        start_odom = self.odom_pose()
+        if start_odom is None:
+            return False
+        target_yaw = start_odom[2] + delta_yaw
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            pose = self.odom_pose()
+            if pose is None:
+                break
+            err = wrap_angle(target_yaw - pose[2])
+            if abs(err) < 0.02:
+                break
+            tw = Twist()
+            tw.angular.z = max(-0.30, min(0.30, 1.5 * err))
+            self.cmd_pub.publish(tw)
+            self.spin_for(0.05)
+        self.cmd_pub.publish(Twist())
+        self.spin_for(0.4)
+        return True
+
+    def look_around(self, timeout):
+        """找目标：原地看 -> 手臂收回 STOW（别挡相机）再看 -> 底盘左右各摆 ~15° 扫死角。
+
+        用户提的："没有识别到目标时，左右移动一下头部相机，看看遗漏的死角/被挡住的视角；
+        如果还没有，就认为桌面清干净了。" 我们的头部是固定相机（没有云台），
+        所以用"收臂 + 原地小幅转向"来代替"摆头"。"""
+        target = self.wait_for_target(timeout)
+        if target is not None:
+            return target
+
+        print('  → 原地没看到目标：先把手臂收回 STOW（别挡相机）再找')
+        self.stow_arm()
+        target = self.wait_for_target(3.0)
+        if target is not None:
+            return target
+
+        offset = 0.0
+        for d in (0.26, -0.52, 0.26):        # +15° -> -15° -> 回原位
+            print('  → 底盘转 %+.0f° 再看' % math.degrees(d))
+            self.rotate_base(d)
+            offset += d
+            target = self.wait_for_target(3.0)
+            if target is not None:
+                if abs(offset) > 1e-6:
+                    self.rotate_base(-offset)   # 转回原朝向
+                side, item = target
+                name, score, center, size = item
+                # 检测结果是"转过的 base_link"下的，转回原朝向后要绕 z 转回来
+                c, s = math.cos(offset), math.sin(offset)
+                center = np.array([c * center[0] - s * center[1],
+                                   s * center[0] + c * center[1], center[2]])
+                # 选臂要在"转回原朝向之后"的坐标下重新判（转着的时候判会把左臂目标误判给右臂）
+                for cand_side in ('left', 'right'):
+                    if float(np.linalg.norm(center - SHOULDER[cand_side])) <= REACH_LEFT:
+                        side = cand_side
+                        break
+                return side, (name, score, center, size)
+        if abs(offset) > 1e-6:
+            self.rotate_base(-offset)
+        print('  → 收臂 + 左右扫过都没目标：认为桌面已清空')
         return None
 
     # --------------------------- PlanningScene ---------------------------
@@ -611,7 +675,7 @@ class TaskManager(MoveItTask):
                 machine.advance('ok')
 
             elif state == State.A_LOOK:
-                current_target = self.wait_for_target(self.look_timeout)
+                current_target = self.look_around(self.look_timeout)
                 if current_target is None:
                     if machine.picked['a'] > 0:
                         print('  ! 工位 A 没有更多目标了（已抓 %d 个）' % machine.picked['a'])
@@ -651,7 +715,7 @@ class TaskManager(MoveItTask):
                 machine.advance('ok' if ok else 'fail', 'navigate')
 
             elif state == State.B_LOOK:
-                current_target = self.wait_for_target(self.look_timeout)
+                current_target = self.look_around(self.look_timeout)
                 if current_target is None:
                     if machine.picked['b'] > 0:
                         print('  ! 工位 B 没有更多目标了（已抓 %d 个）' % machine.picked['b'])
