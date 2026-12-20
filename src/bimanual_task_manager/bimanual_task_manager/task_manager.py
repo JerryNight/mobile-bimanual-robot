@@ -40,7 +40,15 @@ GRIP_OPEN = 0.030
 GRIP_CLOSE = 0.007
 FINGER_BELOW_TCP = 0.030
 SHOULDER_LEFT = np.array([0.0, 0.372, 0.770])
-REACH_LEFT = 0.80
+REACH_LEFT = 0.86   # 肩到目标的可达半径（UR5e 够得着约 0.85 m；蓝方块那类远处目标距离正好 0.80，写 0.80 会被卡掉）
+# 抓完一个之后停的"待命位"（就是第 24 课的 MID_LEFT 中转姿态：前伸、不挡相机）
+READY_LEFT = SEED_LEFT
+# 往收纳筐里放东西的落点（中心 x, y，TCP 高度固定 0.70）：筐内 0.21 x 0.29 m 的净空，
+# 一个方块占 5 cm —— 一次抓多个时轮着放，不然第二个会和第一个撞（曾经 PLACE 只走 50%）
+BASKET_DROPS = [(0.78, 0.43), (0.75, 0.37), (0.81, 0.49), (0.74, 0.49), (0.82, 0.37)]
+# 收纳筐在 base_link 下的开口范围（已经放进筐里的东西不要再当目标）
+BASKET_ZONE = (0.66, 0.90, 0.27, 0.59)
+
 NOMINAL_SIZES = {
     'red_cube': (0.05, 0.05, 0.05),
     'blue_cube': (0.05, 0.05, 0.05),
@@ -81,6 +89,8 @@ class TaskManager(MoveItTask):
         self.look_timeout = float(self.get_parameter('look_timeout').value)
         self.stop_after_a = bool(self.get_parameter('stop_after_a').value)
 
+        self.place_count = 0       # 往筐里放第几个（决定落点）
+        self.bad_targets = []      # IK/规划失败的坐标（以后别再选它）
         self.detections = None
         self.detections_time = 0.0
         self.create_subscription(Detection3DArray, '/detections',
@@ -111,6 +121,12 @@ class TaskManager(MoveItTask):
                         np.array([c.x, c.y, c.z]), np.array([s.x, s.y, s.z])))
         return out
 
+    @staticmethod
+    def _in_basket(center):
+        """已经在收纳筐里的（之前抓进去的）不算新目标。"""
+        x0, x1, y0, y1 = BASKET_ZONE
+        return x0 <= center[0] <= x1 and y0 <= center[1] <= y1
+
     def wait_for_target(self, timeout):
         """等一个"左臂够得着"的检测结果，取最近的那个。"""
         deadline = time.time() + timeout
@@ -119,7 +135,11 @@ class TaskManager(MoveItTask):
             if self.detections is None or time.time() - self.detections_time > 3.0:
                 continue
             candidates = [item for item in self.detection_list()
-                          if np.linalg.norm(item[2] - SHOULDER_LEFT) <= REACH_LEFT]
+                          if np.linalg.norm(item[2] - SHOULDER_LEFT) <= REACH_LEFT
+                          and not self._in_basket(item[2])
+                          and 0.45 <= item[2][2] <= 0.70   # 被挡住一半的检测 z 会偏高，不要
+                          and not any(np.hypot(item[2][0] - bx, item[2][1] - by) < 0.05
+                                      for bx, by in self.bad_targets)]
             if candidates:
                 candidates.sort(key=lambda item: np.linalg.norm(item[2] - SHOULDER_LEFT))
                 return candidates[0]
@@ -285,8 +305,10 @@ class TaskManager(MoveItTask):
         lift = np.array([center[0], center[1], grasp_z + 0.15])
 
         if place == 'basket':
-            above = np.array(PLACE_TARGETS['basket']['above'], dtype=float)
-            drop = np.array([0.78, 0.43, PLACE_TARGETS['basket']['drop_z']])
+            dx, dy = BASKET_DROPS[self.place_count % len(BASKET_DROPS)]
+            self.place_count += 1
+            drop = np.array([dx, dy, PLACE_TARGETS['basket']['drop_z']])
+            above = np.array([dx - 0.03, dy - 0.08, 0.80])
         else:
             ax, ay = PLACE_TARGETS['tray']['above_xyz']
             drop_z = PLACE_TARGETS['tray']['surface_z'] + size[2] / 2.0 + 0.016
@@ -303,7 +325,8 @@ class TaskManager(MoveItTask):
                              ('above', above), ('drop', drop)):
             q = self.ik_tcp('left', point, quat, seed=seed, fingers=GRIP_OPEN)
             if q is None:
-                print('  ! IK failed: %s' % label)
+                print('  ! IK failed: %s（这个目标先拉黑，下一轮 LOOK 跳过它）' % label)
+                self.bad_targets.append((float(center[0]), float(center[1])))
                 return False
             sols[label] = q
             seed = q
@@ -365,19 +388,35 @@ class TaskManager(MoveItTask):
         if frac >= 0.99:
             self.exec_arm('left', traj)
 
-        print('  STEP STOW (OMPL)')
-        traj = self.plan_joint_goal('left', STOW_LEFT)
-        if traj is not None:
-            self.exec_arm('left', traj)
+        # 抓完一个**不回家**：OMPL 退到待命位（READY），A_LOOK 接着看还有没有下一个
+        return self.park_arm()
+
+    def park_arm(self):
+        """抓完一个之后的"待命位"：就停在筐上方（Cartesian 退上来的那个 above 点）。
+
+        踩过的坑：一开始让它 OMPL 回第 24 课的 MID_LEFT（TCP≈(0.55,0.25,0.80)），
+        结果那条手臂正好挡在相机和桌上剩下的方块之间 → 检测到的是"被挡掉一半"的
+        方块，中心偏了 18 cm（0.555 vs 0.73）→ 下一步 IK / OMPL 全失败。
+        停在筐上方 (0.75,0.35,0.80) 不挡视线（它在物体后面、偏左 0.2 m），
+        也不用多走一段路。真正收工才 stow_arm()。
+        """
+        print('  STEP PARK: 留在筐上方待命（不回 home）')
         return True
 
-    def safe_cleanup(self):
-        """ABORT 收场：张爪 + 回 STOW。"""
-        print('  cleanup: open gripper + stow')
-        self.grip('left', GRIP_OPEN, 1.0)
+    def stow_arm(self):
+        """OMPL 收回 STOW（只有收工 / 收尾才做）。"""
+        print('  STEP STOW (OMPL)')
         traj = self.plan_joint_goal('left', STOW_LEFT)
-        if traj is not None:
-            self.exec_arm('left', traj)
+        if traj is None:
+            print('  ! STOW 规划失败，手臂停在原地')
+            return False
+        return self.exec_arm('left', traj)
+
+    def safe_cleanup(self):
+        """ABORT 收场：张爪 + OMPL 回 STOW。"""
+        print('  cleanup: open gripper + stow (OMPL)')
+        self.grip('left', GRIP_OPEN, 1.0)
+        self.stow_arm()
 
     # ------------------------------ 主循环 ------------------------------
     def run(self):
@@ -395,8 +434,12 @@ class TaskManager(MoveItTask):
             elif state == State.A_LOOK:
                 current_target = self.wait_for_target(self.look_timeout)
                 if current_target is None:
-                    print('  ! 工位 A 没看到可抓的目标')
-                    machine.advance('retry', 'no target')
+                    if machine.picked['a'] > 0:
+                        print('  ! 工位 A 没有更多目标了（已抓 %d 个）' % machine.picked['a'])
+                        machine.go(State.A_STOW, 'no more targets')
+                    else:
+                        print('  ! 工位 A 没看到可抓的目标')
+                        machine.advance('retry', 'no target')
                 else:
                     print('  see %s score=%.2f center=%s' %
                           (current_target[0], current_target[1],
@@ -405,10 +448,17 @@ class TaskManager(MoveItTask):
 
             elif state == State.A_PICK:
                 ok = self.pick_and_place(current_target, 'basket')
+                if ok:
+                    machine.picked['a'] += 1
+                    print('  picked at A: %d' % machine.picked['a'])
                 machine.advance('ok' if ok else 'retry', 'pick A')
                 if ok and self.stop_after_a:
                     print('  stop_after_a=true -> 工位 A 任务完成，结束')
                     machine.state = State.DONE
+
+            elif state == State.A_STOW:
+                self.stow_arm()
+                machine.advance('ok')
 
             elif state == State.DRIVE_TO_B:
                 bx, by, byaw = self.station_b
@@ -420,8 +470,12 @@ class TaskManager(MoveItTask):
             elif state == State.B_LOOK:
                 current_target = self.wait_for_target(self.look_timeout)
                 if current_target is None:
-                    print('  ! 工位 B 没看到可抓的目标')
-                    machine.advance('retry', 'no target')
+                    if machine.picked['b'] > 0:
+                        print('  ! 工位 B 没有更多目标了（已抓 %d 个）' % machine.picked['b'])
+                        machine.go(State.B_STOW, 'no more targets')
+                    else:
+                        print('  ! 工位 B 没看到可抓的目标')
+                        machine.advance('retry', 'no target')
                 else:
                     print('  see %s score=%.2f center=%s' %
                           (current_target[0], current_target[1],
@@ -430,7 +484,14 @@ class TaskManager(MoveItTask):
 
             elif state == State.B_PICK:
                 ok = self.pick_and_place(current_target, 'tray')
+                if ok:
+                    machine.picked['b'] += 1
+                    print('  picked at B: %d' % machine.picked['b'])
                 machine.advance('ok' if ok else 'retry', 'pick B')
+
+            elif state == State.B_STOW:
+                self.stow_arm()
+                machine.advance('ok')
 
         if machine.state == State.ABORT:
             self.safe_cleanup()
@@ -441,7 +502,6 @@ class TaskManager(MoveItTask):
         print('state history:')
         for item in machine.history:
             print('   ', item)
-
 
 def main():
     rclpy.init()

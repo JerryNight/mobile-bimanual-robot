@@ -4,16 +4,24 @@
 状态：
     IDLE            刚启动，准备去工位 A 看
     A_LOOK          工位 A：等感知给出一个可抓的目标
-    A_PICK          工位 A：抓起来 -> 放进收纳筐
-    DRIVE_TO_B      自己开到工位 B（没有导航层之前的"笨导航"）
+    A_PICK          工位 A：抓起来 -> 放进收纳筐      （抓完 → 回到 A_LOOK，不回家）
+    A_STOW          工位 A 抓完了（看不到新目标）→ 收拢手臂
+    DRIVE_TO_B      自己开到工位 B（NavigateToPose）
     B_LOOK          工位 B：等感知给出一个可抓的目标
-    B_PICK          工位 B：抓起来 -> 放到托盘上
+    B_PICK          工位 B：抓起来 -> 放到托盘上       （抓完 → 回到 B_LOOK）
+    B_STOW          工位 B 抓完了 → 收拢手臂
     DONE            全部完成
     ABORT           失败收场（张爪 + 回 STOW）
 
-每个状态执行完会返回 (outcome, detail)：
-    'ok'      这一步成功 -> 按 next 走
-    'retry'   这一步没成但可以重来（比如没看到目标 / 抓空了）
+关于"连续抓取不回家"（第 28 课修正）：
+  以前每抓完一个就 OMPL 回 STOW，然后从 STOW 再去抓下一个——既慢，又因为 STOW
+  路径从筐上方横穿桌面而撞到（PlanningScene 里当时还没有椅子）把车掀翻。
+  现在：抓完 → 停在中间的 READY 位 → A_LOOK 再看下一个；真的没目标了
+  （或者抓够了）才 A_STOW 收拢。
+
+每个状态执行完返回 outcome：
+    'ok'      成功 -> 走下一条
+    'retry'   没成但能重来（比如没看到目标 / 抓空了）
     'fail'    不可恢复 -> ABORT
 """
 
@@ -24,9 +32,11 @@ class State(Enum):
     IDLE = 'IDLE'
     A_LOOK = 'A_LOOK'
     A_PICK = 'A_PICK'
+    A_STOW = 'A_STOW'
     DRIVE_TO_B = 'DRIVE_TO_B'
     B_LOOK = 'B_LOOK'
     B_PICK = 'B_PICK'
+    B_STOW = 'B_STOW'
     DONE = 'DONE'
     ABORT = 'ABORT'
 
@@ -35,10 +45,12 @@ class State(Enum):
 NEXT_ON_OK = {
     State.IDLE: State.A_LOOK,
     State.A_LOOK: State.A_PICK,
-    State.A_PICK: State.DRIVE_TO_B,
+    State.A_PICK: State.A_LOOK,      # 抓完先不回 home，继续看还有没有
+    State.A_STOW: State.DRIVE_TO_B,
     State.DRIVE_TO_B: State.B_LOOK,
     State.B_LOOK: State.B_PICK,
-    State.B_PICK: State.DONE,
+    State.B_PICK: State.B_LOOK,
+    State.B_STOW: State.DONE,
 }
 
 # 重试时回到哪个状态（从当前状态往回退一步）
@@ -57,6 +69,7 @@ class TaskStateMachine:
         self.state = State.IDLE
         self.max_retries = max_retries
         self.retries = {state: 0 for state in State}
+        self.picked = {'a': 0, 'b': 0}
         self.history = []
 
     def advance(self, outcome, detail=''):
@@ -78,6 +91,12 @@ class TaskStateMachine:
         else:
             self.state = State.ABORT
         return self.state
+
+    def go(self, state, detail=''):
+        """直接跳到某个状态（例如 LOOK 发现没目标了 -> STOW）。"""
+        self.history.append((self.state.name, 'goto', detail or state.name))
+        self.state = state
+        return state
 
     def is_finished(self):
         return self.state in (State.DONE, State.ABORT)
