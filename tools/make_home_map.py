@@ -106,9 +106,14 @@ def main():
         for collision in model.iter('collision'):
             pose = collision.find('pose').text.split()
             size = collision.find('geometry').find('box').find('size').text.split()
-            # 只画"挡路"的部分：门楣（z 中心 2.35，门洞上方）不能画，
-            # 否则 2D 地图会把门洞堵死（踩过：planner 说 Failed to create plan）
-            if float(pose[2]) > 1.2:
+            # 只画"落地、挡路"的部分：门楣（z 中心 2.35、厚 0.5 → 底面 2.1 m）不能画，
+            # 否则 2D 地图会把门洞堵死（踩过：planner 说 Failed to create plan）。
+            # 判据用盒子的**底面高度**，不能用中心高度 —— 墙体盒子中心 z=1.3（高 2.6），
+            # 之前写  把墙也一起滤掉了 → 地图里没有墙 → 门洞附近 cost 全 0
+            # → NavFn 贴着门框走 → 手臂卡门、翻车。
+            z_center = float(pose[2])
+            z_size = float(size[2])
+            if z_center - z_size / 2.0 > 1.2:
                 continue
             fill_rect(float(pose[0]), float(pose[1]), float(size[0]), float(size[1]),
                       float(pose[5]) if len(pose) > 5 else 0.0)
