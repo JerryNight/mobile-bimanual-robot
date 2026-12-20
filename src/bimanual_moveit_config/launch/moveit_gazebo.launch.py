@@ -20,11 +20,13 @@
 
 
 import os
+import uuid
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, IncludeLaunchDescription,
-                            OpaqueFunction, SetLaunchConfiguration, TimerAction)
+                            OpaqueFunction, SetEnvironmentVariable,
+                            SetLaunchConfiguration, TimerAction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -52,6 +54,7 @@ def resolve_spawn(context):
 def generate_launch_description():
     desc_share = get_package_share_directory('bimanual_description')
     moveit_share = get_package_share_directory('bimanual_moveit_config')
+    default_gz_partition = 'bimanual_%s' % uuid.uuid4().hex[:8]
 
     # ---- 1) Gazebo + ros2_control ----
     gazebo = IncludeLaunchDescription(
@@ -64,6 +67,8 @@ def generate_launch_description():
             'spawn_x': LaunchConfiguration('spawn_x'),
             'spawn_y': LaunchConfiguration('spawn_y'),
             'spawn_yaw': LaunchConfiguration('spawn_yaw'),
+            'ros_domain_id': LaunchConfiguration('ros_domain_id'),
+            'gz_partition': LaunchConfiguration('gz_partition'),
         }.items(),
     )
 
@@ -101,6 +106,11 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        DeclareLaunchArgument('ros_domain_id', default_value='42',
+                              description='ROS_DOMAIN_ID shared by Gazebo bridge, MoveIt, perception and task manager'),
+        DeclareLaunchArgument('gz_partition', default_value=default_gz_partition,
+                              description='Gazebo Transport partition for isolated experiment instances'),
+        SetEnvironmentVariable('ROS_DOMAIN_ID', LaunchConfiguration('ros_domain_id')),
         DeclareLaunchArgument('gui', default_value='true'),
         DeclareLaunchArgument('rviz', default_value='true'),
         DeclareLaunchArgument('world', default_value='home_scene.sdf'),

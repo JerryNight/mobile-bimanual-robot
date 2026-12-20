@@ -31,6 +31,7 @@ from tf2_ros import Buffer, TransformListener
 from vision_msgs.msg import Detection3DArray
 
 from bimanual_task_manager.moveit_client import MoveItTask, top_down_quat
+from bimanual_task_manager.episode_bridge import EpisodeEventSink
 from bimanual_task_manager.scene_objects import PLACE_TARGETS, STATION_OBJECTS
 from bimanual_task_manager.task_state_machine import State, TaskStateMachine
 
@@ -153,6 +154,21 @@ class TaskManager(MoveItTask):
         ]
         self.look_timeout = float(self.get_parameter('look_timeout').value)
         self.stop_after_a = bool(self.get_parameter('stop_after_a').value)
+        self.declare_parameter('episode_id', '')
+        self.declare_parameter('events_path', '')
+        self.declare_parameter('candidate_id', '')
+        self.episode_id = str(self.get_parameter('episode_id').value)
+        self.events_path = str(self.get_parameter('events_path').value)
+        self.experiment_candidate_id = str(self.get_parameter('candidate_id').value)
+        self.event_sink = None
+        self._attempt_count = 0
+        self._retry_count = 0
+        if self.episode_id and self.events_path:
+            self.event_sink = EpisodeEventSink(self.events_path, self.episode_id)
+            self.get_logger().info(
+                'EPISODE_BRIDGE enabled id=%s path=%s' % (self.episode_id, self.events_path))
+        elif self.episode_id or self.events_path:
+            self.get_logger().warning('EPISODE_BRIDGE disabled: set both episode_id and events_path')
 
         self.place_count = 0       # 往筐里放第几个（决定落点）
         self.tray_count = 0        # 往托盘上放第几个
@@ -175,6 +191,120 @@ class TaskManager(MoveItTask):
         self.tf_listener = TransformListener(self.tf_buffer, self)
         # 第 28 课：移动交给 Nav2 —— /navigate_to_pose（Action）
         self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
+
+    # ------------------------- optional Episode Bridge -------------------------
+    def _emit_event(self, stage, event, status='INFO', payload=None):
+        if self.event_sink is None:
+            return None
+        return self.event_sink.emit(
+            stage=stage, event=event, status=status,
+            sim_time_ns=int(self.get_clock().now().nanoseconds),
+            wall_time_ns=time.time_ns(),
+            attempt_index=max(1, int(self._attempt_count)),
+            payload=payload or {},
+        )
+
+    @staticmethod
+    def _target_payload(item, arm=None):
+        name, score, center, size = item
+        return {
+            'target_class': str(name),
+            'score': round(float(score), 4),
+            'center_base_link': [round(float(v), 4) for v in center],
+            'size': [round(float(v), 4) for v in size],
+            'arm': str(arm) if arm is not None else None,
+        }
+
+    # Wrappers below only observe inherited MoveItTask calls; control logic stays unchanged.
+    def ik_tcp(self, *args, **kwargs):
+        side = kwargs.get('side', args[0] if args else 'unknown')
+        q = super().ik_tcp(*args, **kwargs)
+        self._emit_event('IK', 'IK_RESULT', 'SUCCESS' if q is not None else 'FAILED',
+                         {'arm': str(side), 'label': 'ik_tcp'})
+        return q
+
+    def plan_joint_goal(self, *args, **kwargs):
+        side = kwargs.get('side', args[0] if args else 'unknown')
+        t0 = time.time()
+        traj = super().plan_joint_goal(*args, **kwargs)
+        self._emit_event('PLAN', 'PLAN_RESULT', 'SUCCESS' if traj is not None else 'FAILED',
+                         {'arm': str(side), 'kind': 'ompl', 'elapsed_wall_s': round(time.time() - t0, 3)})
+        return traj
+
+    def plan_cartesian(self, *args, **kwargs):
+        side = kwargs.get('side', args[0] if args else 'unknown')
+        t0 = time.time()
+        traj, frac, code = super().plan_cartesian(*args, **kwargs)
+        ok = traj is not None and frac >= 0.99
+        self._emit_event('PLAN', 'PLAN_RESULT', 'SUCCESS' if ok else 'FAILED',
+                         {'arm': str(side), 'kind': 'cartesian', 'fraction': round(float(frac), 4),
+                          'error_code': int(code), 'elapsed_wall_s': round(time.time() - t0, 3)})
+        return traj, frac, code
+
+    def exec_arm(self, side, jt, settle=0.4, watch=False):
+        t0 = time.time()
+        ok = super().exec_arm(side, jt, settle=settle, watch=watch)
+        self._emit_event('EXEC', 'EXEC_RESULT', 'SUCCESS' if ok else 'FAILED',
+                         {'arm': str(side), 'kind': 'arm', 'elapsed_wall_s': round(time.time() - t0, 3)})
+        return ok
+
+    def grip(self, side, value, duration=1.5):
+        self._emit_event('GRIP', 'GRIPPER_COMMANDED', 'STARTED',
+                         {'arm': str(side), 'opening_cmd_m': float(value), 'duration_s': float(duration)})
+        t0 = time.time()
+        ok = super().grip(side, value, duration=duration)
+        self._emit_event('EXEC', 'EXEC_RESULT', 'SUCCESS' if ok else 'FAILED',
+                         {'arm': str(side), 'kind': 'gripper', 'opening_cmd_m': float(value),
+                          'elapsed_wall_s': round(time.time() - t0, 3)})
+        return ok
+
+    def attach_box(self, side, obj_id, center, size, touch_links=None):
+        result = super().attach_box(side, obj_id, center, size, touch_links=touch_links)
+        self._emit_event('GRIP', 'LOGICAL_ATTACHED', 'INFO',
+                         {'arm': str(side), 'object_class': str(obj_id), 'attachment_kind': 'moveit_logical'})
+        return result
+
+    def detach_object(self, side, obj_id):
+        result = super().detach_object(side, obj_id)
+        self._emit_event('GRIP', 'LOGICAL_DETACHED', 'INFO',
+                         {'arm': str(side), 'object_class': str(obj_id)})
+        return result
+
+    def rotate_base(self, delta_yaw, timeout=20.0):
+        t0 = time.time()
+        ok = self._rotate_base_uninstrumented(delta_yaw, timeout=timeout)
+        self._emit_event('BASE', 'BASE_ROTATE_RESULT', 'SUCCESS' if ok else 'FAILED',
+                         {'requested_delta_rad': float(delta_yaw), 'elapsed_wall_s': round(time.time() - t0, 3)})
+        return ok
+
+    def micro_shift_base(self, dx, speed=0.05, timeout=10.0, budget=True):
+        before = tuple(float(v) for v in self.pose_map)
+        moved = self._micro_shift_base_uninstrumented(dx, speed=speed, timeout=timeout, budget=budget)
+        self._emit_event('BASE', 'MICRO_SHIFT_RESULT', 'SUCCESS' if moved is not None else 'FAILED',
+                         {'requested_dx_m': float(dx),
+                          'actual_dx_m': (round(float(moved), 4) if moved is not None else None),
+                          'budget': bool(budget), 'shift_count': int(self.shift_count),
+                          'pose_map_before': [round(v, 4) for v in before],
+                          'pose_map_after': [round(float(v), 4) for v in self.pose_map]}) 
+        return moved
+
+    def look_around(self, timeout):
+        self._emit_event('LOOK', 'LOOK_STARTED', 'STARTED',
+                         {'station': self.station, 'timeout_s': float(timeout)})
+        t0 = time.time()
+        result = self._look_around_uninstrumented(timeout)
+        if result is None:
+            self._emit_event('LOOK', 'LOOK_RESULT', 'FAILED',
+                             {'station': self.station, 'found': False, 'elapsed_wall_s': round(time.time() - t0, 3)})
+        else:
+            side, item = result
+            payload = self._target_payload(item, arm=side)
+            payload['station'] = self.station
+            self._emit_event('TARGET', 'TARGET_SELECTED', 'INFO', payload)
+            self._emit_event('LOOK', 'LOOK_RESULT', 'SUCCESS',
+                             {'station': self.station, 'found': True, 'target_class': str(item[0]),
+                              'elapsed_wall_s': round(time.time() - t0, 3)})
+        return result
 
     # ------------------------------- 感知 -------------------------------
     def on_detections(self, msg):
@@ -314,7 +444,7 @@ class TaskManager(MoveItTask):
                 return (None, item)
         return None
 
-    def rotate_base(self, delta_yaw, timeout=20.0):
+    def _rotate_base_uninstrumented(self, delta_yaw, timeout=20.0):
         """原地转 delta_yaw 弧度（用 odom 的 yaw 闭环）。只用于"没看到目标时扫一眼"。"""
         start_odom = self.odom_pose()
         if start_odom is None:
@@ -336,7 +466,7 @@ class TaskManager(MoveItTask):
         self.spin_for(0.4)
         return True
 
-    def micro_shift_base(self, dx, speed=0.05, timeout=10.0, budget=True):
+    def _micro_shift_base_uninstrumented(self, dx, speed=0.05, timeout=10.0, budget=True):
         """沿当前车头方向缓慢平移 |dx| 米（odom 闭环）。用于"够不着放置点"时把底盘挪近。
 
         只做纯平移、不转向；动之前必须先把手臂收好（调用方负责）。
@@ -380,7 +510,7 @@ class TaskManager(MoveItTask):
         self.set_station_scene(self.station)
         return moved
 
-    def look_around(self, timeout):
+    def _look_around_uninstrumented(self, timeout):
         """找目标：原地看 -> 收臂再看 -> 旋转底盘扫视（工位 A ±15°，工位 B 扫 ±15°/±30° 一整圈）。
 
         头部是固定相机（水平视场 60°）：工位 B 三件物体在 0.66 m 处横向铺开
@@ -1137,9 +1267,44 @@ class TaskManager(MoveItTask):
     # ------------------------------ 主循环 ------------------------------
     def run(self):
         machine = TaskStateMachine(max_retries=2)
+        self._attempt_count = 0
+        self._retry_count = 0
+        self._emit_event('EPISODE', 'EPISODE_STARTED', 'STARTED', {
+            'task_ref': 'station_a_pick_one_into_basket@v1',
+            'candidate_id': self.experiment_candidate_id,
+            'initial_pose_world': [float(v) for v in self.spawn_pose],
+            'station': self.station,
+            'stop_after_a': bool(self.stop_after_a),
+        })
+        original_advance = machine.advance
+
+        def _advance(outcome, detail=''):
+            before = machine.state
+            nxt = original_advance(outcome, detail)
+            if outcome == 'retry':
+                self._retry_count += 1
+                status = 'TIMEOUT' if 'target' in str(detail).lower() else 'FAILED'
+                self._emit_event('RETRY', 'RETRY_SCHEDULED', status, {
+                    'state': before.value, 'next_state': nxt.value,
+                    'retry_count': int(self._retry_count), 'detail': str(detail),
+                })
+            return nxt
+
+        machine.advance = _advance
         current_target = None
+        previous_state = None
+        start_wall = time.time()
+        start_sim_ns = int(self.get_clock().now().nanoseconds)
         while rclpy.ok() and not machine.is_finished():
             state = machine.state
+            if state in (State.A_PICK, State.B_PICK):
+                self._attempt_count += 1
+            self._emit_event('EPISODE', 'STATE_ENTERED', 'INFO', {
+                'state': state.value,
+                'previous_state': previous_state.value if previous_state is not None else None,
+                'attempt_count': int(self._attempt_count),
+            })
+            previous_state = state
             print('STATE %s' % state.value, flush=True)
 
             if state == State.IDLE:
@@ -1234,6 +1399,15 @@ class TaskManager(MoveItTask):
         else:
             print('TASK: DONE')
 
+        self._emit_event('EPISODE', 'STATE_ENTERED', 'INFO', {
+            'state': machine.state.value,
+            'terminal': True,
+            'program_completed': bool(machine.state != State.ABORT),
+            'attempt_count': int(self._attempt_count),
+            'retry_count': int(self._retry_count),
+            'duration_wall_s': round(time.time() - start_wall, 3),
+            'duration_sim_s': round((int(self.get_clock().now().nanoseconds) - start_sim_ns) / 1e9, 3),
+        })
         print('state history:')
         for item in machine.history:
             print('   ', item)
@@ -1244,6 +1418,8 @@ def main():
     try:
         node.run()
     finally:
+        if getattr(node, 'event_sink', None) is not None:
+            node.event_sink.close()
         node.destroy_node()
         rclpy.shutdown()
 
