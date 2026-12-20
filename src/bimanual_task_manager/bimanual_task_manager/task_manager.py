@@ -321,15 +321,52 @@ class TaskManager(MoveItTask):
         # ---- IK（MoveIt /compute_ik）----
         sols = {}
         seed = np.array(SEED_LEFT)
-        for label, point in (('pregrasp', pre), ('grasp', grasp), ('lift', lift),
-                             ('above', above), ('drop', drop)):
+
+        def solve(point, label, fallback=False):
+            """用上一个解当种子解 IK；fallback=True 时解不出来再用固定种子 SEED_LEFT 试一次。
+
+            pregrasp→grasp→lift 要分支连续（笛卡尔直线段），所以不让 fallback；
+            above/drop 本来就靠 OMPL 飞过去，分支不一致没关系 —— 绿圆柱那次 lift 用了
+            +0.10 的低抬升之后，从那个解出发去解筐上方的 above 就解不出来了。"""
+            nonlocal seed
             q = self.ik_tcp('left', point, quat, seed=seed, fingers=GRIP_OPEN)
+            if q is None and fallback:
+                q = self.ik_tcp('left', point, quat, seed=np.array(SEED_LEFT), fingers=GRIP_OPEN)
             if q is None:
-                print('  ! IK failed: %s（这个目标先拉黑，下一轮 LOOK 跳过它）' % label)
-                self.bad_targets.append((float(center[0]), float(center[1])))
+                print('  ! IK failed: %s' % label)
                 return False
             sols[label] = q
             seed = q
+            return True
+
+        for label, point in (('pregrasp', pre), ('grasp', grasp)):
+            if not solve(point, label):
+                self.bad_targets.append((float(center[0]), float(center[1])))
+                print('  → 这个目标先拉黑，下一轮 LOOK 跳过它')
+                return False
+
+        # lift：默认抬 15 cm。但伸到可达边缘的目标（比如工位 A 最远的绿圆柱，
+        # 肩到它 0.85 m）抬 15 cm 那个位姿的 IK 解不出来 —— 依次降低抬升高度，
+        # 取第一个有解的。这样"桌上的东西"能靠感知依次抓完，不会因为一个够不着的
+        # 高度就把整个工位判成"没目标了"。
+        lifted = False
+        for dz in (0.15, 0.10, 0.08, 0.06):
+            lift_try = np.array([center[0], center[1], grasp_z + dz])
+            if solve(lift_try, 'lift'):
+                lift = lift_try
+                lifted = True
+                print('  lift 高度: +%.2f m' % dz)
+                break
+        if not lifted:
+            self.bad_targets.append((float(center[0]), float(center[1])))
+            print('  → 这个目标先拉黑，下一轮 LOOK 跳过它')
+            return False
+
+        for label, point in (('above', above), ('drop', drop)):
+            if not solve(point, label, fallback=True):
+                self.bad_targets.append((float(center[0]), float(center[1])))
+                print('  → 这个目标先拉黑，下一轮 LOOK 跳过它')
+                return False
 
         print('  STEP OPEN')
         self.grip('left', GRIP_OPEN, 1.0)
