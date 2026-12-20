@@ -64,6 +64,8 @@ class TaskManager(MoveItTask):
         self.declare_parameter('station_b_y', -1.35)
         self.declare_parameter('station_b_yaw', 0.0)
         self.declare_parameter('look_timeout', 15.0)
+        # 只验工位 A：抓完进筐就结束（不去 DRIVE_TO_B）
+        self.declare_parameter('stop_after_a', False)
 
         self.spawn_pose = (float(self.get_parameter('spawn_x').value),
                            float(self.get_parameter('spawn_y').value),
@@ -77,6 +79,7 @@ class TaskManager(MoveItTask):
             if pair.strip()
         ]
         self.look_timeout = float(self.get_parameter('look_timeout').value)
+        self.stop_after_a = bool(self.get_parameter('stop_after_a').value)
 
         self.detections = None
         self.detections_time = 0.0
@@ -315,6 +318,12 @@ class TaskManager(MoveItTask):
 
         print('  STEP GRASP (Cartesian)')
         traj, frac, _code = self.plan_cartesian('left', [(grasp, quat)], max_step=0.01)
+        if frac < 0.99:
+            # pregrasp -> grasp 是一段 12 cm 的竖直下降，终点就在方块里（手指夹住它），
+            # 碰撞检查偶尔会判 "碰"。这里关掉碰撞检查再试一次（直线下降本身是安全的）。
+            print('    fraction=%.2f -> 关掉碰撞检查重试' % frac)
+            traj, frac, _code = self.plan_cartesian('left', [(grasp, quat)], max_step=0.01,
+                                                    avoid_collisions=False)
         print('    fraction=%.2f' % frac)
         if frac < 0.99 or not self.exec_arm('left', traj):
             return False
@@ -397,6 +406,9 @@ class TaskManager(MoveItTask):
             elif state == State.A_PICK:
                 ok = self.pick_and_place(current_target, 'basket')
                 machine.advance('ok' if ok else 'retry', 'pick A')
+                if ok and self.stop_after_a:
+                    print('  stop_after_a=true -> 工位 A 任务完成，结束')
+                    machine.state = State.DONE
 
             elif state == State.DRIVE_TO_B:
                 bx, by, byaw = self.station_b
