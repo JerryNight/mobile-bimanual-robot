@@ -184,12 +184,8 @@ local_costmap:
       height: 5
       resolution: 0.05
       transform_tolerance: 0.30
-      # 用「圆形」footprint：按「左臂到右臂最远」算 —— 收拢时左 wrist_1 在 (x=-0.11, y=0.574)，
-      # 加上连杆自身尺寸，离车体中心 ~0.63 m → 取 0.65（不是按底盘 0.64x0.52 算的 0.50！
-      # 之前写 0.50，导航时手臂卡在门框上过不去）
-      # 多边形的话规划器只按内切半径(0.26)算 lethal，转弯时车身对角线会蹭到门框
-      # （踩过：车在门洞里转 46 度卡住）。圆半径 0.50 会让 lethal 圈正好等于真实外伸。
-      robot_radius: 0.65
+      footprint: "[[0.32, 0.74], [0.32, -0.74], [-0.48, -0.74], [-0.48, 0.74]]"
+      footprint_padding: 0.0
       plugins: ["obstacle_layer", "inflation_layer"]
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
@@ -206,8 +202,8 @@ local_costmap:
           obstacle_min_range: 0.30
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 2.5
-        inflation_radius: 0.40
+        cost_scaling_factor: 2.0
+        inflation_radius: 0.95
       always_send_full_costmap: true
 
 global_costmap:
@@ -221,7 +217,8 @@ global_costmap:
       resolution: 0.05
       track_unknown_space: true
       transform_tolerance: 0.50
-      robot_radius: 0.65
+      footprint: "[[0.32, 0.74], [0.32, -0.74], [-0.48, -0.74], [-0.48, 0.74]]"
+      footprint_padding: 0.0
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
@@ -241,6 +238,6 @@ global_costmap:
           obstacle_min_range: 0.30
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 2.5
-        inflation_radius: 0.45
+        cost_scaling_factor: 2.0
+        inflation_radius: 1.10
       always_send_full_costmap: true
