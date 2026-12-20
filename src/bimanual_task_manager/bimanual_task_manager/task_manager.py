@@ -24,6 +24,8 @@ import time
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Twist
+from nav2_msgs.action import NavigateToPose
+from rclpy.action import ActionClient
 from rclpy.duration import Duration
 from tf2_ros import Buffer, TransformListener
 from vision_msgs.msg import Detection3DArray
@@ -83,6 +85,8 @@ class TaskManager(MoveItTask):
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
+        # 第 28 课：移动交给 Nav2 —— /navigate_to_pose（Action）
+        self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
 
     # ------------------------------- 感知 -------------------------------
     def on_detections(self, msg):
@@ -194,6 +198,39 @@ class TaskManager(MoveItTask):
         self.cmd_pub.publish(Twist())
         self.spin_for(0.3)
         return False
+
+    def navigate_to_map(self, x, y, yaw, timeout=240.0):
+        """调 Nav2 的 /navigate_to_pose，目标点给在 map 坐标系里。
+
+        地图是 tools/make_home_map.py 按世界坐标画的 -> map 坐标系就是仿真世界坐标系，
+        工位 B 的坐标直接写 (3.25, -1.35, 0) 就行。
+        """
+        if not self.nav_client.wait_for_server(timeout_sec=60.0):
+            print('  ! navigate_to_pose 服务端不在（Nav2 起了吗？）')
+            return False
+        goal = NavigateToPose.Goal()
+        goal.pose.header.frame_id = 'map'
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x = float(x)
+        goal.pose.pose.position.y = float(y)
+        goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        print('  navigate_to_pose -> map (%.2f, %.2f, yaw %.2f)' % (x, y, yaw))
+        accept = self.nav_client.send_goal_async(goal)
+        rclpy.spin_until_future_complete(self, accept, timeout_sec=20.0)
+        handle = accept.result() if accept.done() else None
+        if handle is None or not handle.accepted:
+            print('  ! 导航目标被拒绝')
+            return False
+        result_future = handle.get_result_async()
+        rclpy.spin_until_future_complete(self, result_future, timeout_sec=timeout)
+        if not result_future.done():
+            print('  ! 导航超时 %.0f s' % timeout)
+            handle.cancel_goal_async()
+            return False
+        status = result_future.result().status
+        print('  navigate_to_pose 结束: status=%d (4=成功)' % status)
+        return status == 4
 
     def back_up(self, distance=0.30, timeout=20.0):
         """先直着倒退一段。
@@ -362,10 +399,11 @@ class TaskManager(MoveItTask):
                 machine.advance('ok' if ok else 'retry', 'pick A')
 
             elif state == State.DRIVE_TO_B:
-                ok = self.drive_route()
+                bx, by, byaw = self.station_b
+                ok = self.navigate_to_map(bx, by, byaw)
                 if ok:
                     self.set_station_scene('b')
-                machine.advance('ok' if ok else 'fail', 'drive')
+                machine.advance('ok' if ok else 'fail', 'navigate')
 
             elif state == State.B_LOOK:
                 current_target = self.wait_for_target(self.look_timeout)
