@@ -36,9 +36,9 @@ from bimanual_task_manager.task_state_machine import State, TaskStateMachine
 
 STOW_LEFT = [-0.17, 0.10, -2.57, 2.52, 1.38, 0.86]
 SEED_LEFT = [-2.265, 0.739, -1.475, 0.736, -0.694, -0.285]   # IK 种子（前伸的中转姿态）
-GRIP_OPEN = 0.030
+GRIP_OPEN = 0.034   # 手指张到最大（限位 0.035）：罐子直径 0.066，张 0.034 时单边余量 1.5 cm（0.030 只有 1.1 cm）
 GRIP_CLOSE = 0.007
-FINGER_BELOW_TCP = 0.030
+FINGER_BELOW_TCP = 0.050   # URDF 实测：指尖在 TCP 下方 0.05 m（手指 z 0.025~0.105，TCP 0.075）
 SHOULDER_LEFT = np.array([0.0, 0.372, 0.770])
 STOW_RIGHT = [-2.972, 3.042, 2.57, 0.622, -1.38, -0.594]
 SEED_RIGHT = [-0.876, 2.101, 1.154, -0.113, -0.694, 0.188]
@@ -46,12 +46,20 @@ SEED_RIGHT = [-0.876, 2.101, 1.154, -0.113, -0.694, 0.188]
 SEED = {'left': SEED_LEFT, 'right': SEED_RIGHT}
 STOW = {'left': STOW_LEFT, 'right': STOW_RIGHT}
 SHOULDER = {'left': SHOULDER_LEFT, 'right': np.array([0.0, -0.372, 0.770])}
-REACH_LEFT = 0.86   # 肩到目标的可达半径（UR5e 够得着约 0.85 m；蓝方块那类远处目标距离正好 0.80，写 0.80 会被卡掉）
-# 抓完一个之后停的"待命位"（就是第 24 课的 MID_LEFT 中转姿态：前伸、不挡相机）
+REACH = 0.86        # 肩到 TCP 的可达半径（UR5e 约 0.85 m；留一点余量）
 READY_LEFT = SEED_LEFT
-# 往收纳筐里放东西的落点（中心 x, y，TCP 高度固定 0.70）：筐内 0.21 x 0.29 m 的净空，
-# 一个方块占 5 cm —— 一次抓多个时轮着放，不然第二个会和第一个撞（曾经 PLACE 只走 50%）
-BASKET_DROPS = [(0.78, 0.43), (0.75, 0.37), (0.74, 0.49), (0.76, 0.46), (0.77, 0.49)]   # 都在左臂 IK 能解的范围内（(0.81,0.49)/(0.82,0.37) 解不出来，换掉了）
+
+# ---- 放置几何（关键：TCP 到被夹物体底面的距离处处一致）----
+GRASP_CLEARANCE = 0.010
+OBJ_BOTTOM_BELOW_TCP = FINGER_BELOW_TCP + GRASP_CLEARANCE   # 0.04 m
+PLACE_ABOVE_DZ = 0.12
+
+# 收纳筐落点（名义 base_link 下的筐内 xy）。BASKET_SLOTS 按优先顺序；
+# 已经被占用的落点（距离 < BASKET_SLOT_MIN_SEP）不会再选。
+# 第 3 个落点 (0.76,0.50) 实测：垂直 above (same xy, z 0.82) -> drop 笛卡尔 100% 成功；
+# 旧的 above (dx-0.03, dy-0.08) 斜着下去在第 3 个落点只走到 57%（关节限位）。
+BASKET_SLOTS = [(0.78, 0.43), (0.75, 0.36), (0.76, 0.50), (0.75, 0.52)]
+BASKET_SLOT_MIN_SEP = 0.065
 # 收纳筐在 base_link 下的开口范围（已经放进筐里的东西不要再当目标）
 BASKET_ZONE = (0.66, 0.90, 0.27, 0.59)
 
@@ -62,8 +70,14 @@ STATION_LANDMARKS = {
     "a": [("red_cube", -2.93, 1.00), ("blue_cube", -2.93, 1.12), ("green_cylinder", -2.93, 1.24)],
     "b": [("green_cylinder", 3.90, -0.90), ("blue_cube", 3.90, -0.73), ("can", 3.90, -1.80)],
 }
-# 往托盘上放东西的落点（世界 xy），一次一个位置
-TRAY_DROPS_WORLD = [(3.97, -1.35), (3.97, -1.44), (3.97, -1.26), (3.90, -1.35)]
+# 托盘（世界系）：盘板中心 (3.97,-1.35)，板面 0.24(x) x 0.36(y)，两个把手在板左右两侧
+# y=-1.48 / -1.22（高 10 cm）。落点网格铺在两把手之间，使用时按"离该肩近"排序。
+TRAY_CENTER_WORLD = (3.97, -1.35)
+TRAY_GRID = [(ox, oy) for ox in (-0.06, -0.03, 0.0, 0.03, 0.06)
+             for oy in (-0.08, -0.04, 0.0, 0.04, 0.08)]
+TRAY_SLOT_MIN_SEP = 0.065
+TRAY_RELEASE_GAP = 0.020    # 松爪时物体底面高于盘面 2 cm
+BASKET_FLOOR_Z = 0.602      # 收纳筐内底板上表面（basket_bottom 0.597 + 0.005）
 
 
 def world_to_base(pose, wx, wy, wz=0.0):
@@ -86,6 +100,26 @@ NOMINAL_SIZES = {
     'green_cylinder': (0.05, 0.05, 0.07),
     'can': (0.066, 0.066, 0.12),
 }
+
+
+# 桌面/台面在 base_link 下的高度（和 scene_objects 一致）：用来卡检测的 z 是否合理
+STATION_SURFACE_Z = {'a': 0.598, 'b': 0.520}
+
+
+def expected_center_z(station, name):
+    """物体立在台面上时的中心高度；类别不认识返回 None。"""
+    size = NOMINAL_SIZES.get(name)
+    z0 = STATION_SURFACE_Z.get(station)
+    if size is None or z0 is None:
+        return None
+    return z0 + size[2] / 2.0
+
+
+# 每个工位实际存在的可抓类别（来自 scene_objects.STATION_OBJECTS）。
+# 场景里没有的类别（比如工位 A 没有 can）一律不接：曾把 A 桌面上一个 0.87 分的假 can
+# 当目标，白白触发了 5 cm 底盘微调。
+STATION_CLASSES = {st: {o[0] for o in objs if o[0] in NOMINAL_SIZES}
+                   for st, objs in STATION_OBJECTS.items()}
 
 
 def wrap_angle(angle):
@@ -126,6 +160,12 @@ class TaskManager(MoveItTask):
         self.last_side = 'left'
         self.station = 'a'
         self.bad_targets = []      # IK/规划失败的坐标（以后别再选它）
+        self.basket_used = []      # 已占用的筐内落点（名义 base 坐标）
+        self.tray_used = []        # 已占用的托盘落点（世界 xy）
+        self.moved_objects = {'a': {}, 'b': {}}   # 已经搬走/放下的物体
+        self.holding = False       # 夹爪里是否还抓着物体（失败收尾用）
+        self.holding_name = None
+        self.shift_count = 0       # 为够到放置点而微调底盘的次数
         self.detections = None
         self.detections_time = 0.0
         self.create_subscription(Detection3DArray, '/detections',
@@ -152,8 +192,32 @@ class TaskManager(MoveItTask):
             hyp = det.results[0].hypothesis
             c = det.bbox.center.position
             s = det.bbox.size
-            out.append((hyp.class_id, float(hyp.score),
-                        np.array([c.x, c.y, c.z]), np.array([s.x, s.y, s.z])))
+            center = np.array([c.x, c.y, c.z])
+            out.append((hyp.class_id, float(hyp.score), center, np.array([s.x, s.y, s.z])))
+        return out
+
+    def _depth_bias_fix(self, center, name):
+        """YOLO-seg 的 3D 中心来自"可见掩码的表面深度"，不是物体几何中心。
+
+        圆柱罐（can）从斜上方看，掩码落在罐子前侧竖面上 → 深度比真实中心近一个半径
+        （0.033 m）。张开的手指单边余量只有 0.011 m，中心偏 0.029 m 时手指会压在罐顶
+        把它顶翻（实测 can 被顶到地上，任务却报 picked at B: 1）。
+        修正：对 can 沿"相机→检测点"的水平方向补回半径；方块/绿圆柱掩码主要落在顶面，
+        中心本来就准，不改。"""
+        if name != 'can':
+            return center
+        try:
+            tf = self.tf_buffer.lookup_transform('base_link', 'head_camera_optical_frame',
+                                                 rclpy.time.Time())
+        except Exception:                                    # noqa: BLE001
+            return center
+        cam = np.array([tf.transform.translation.x, tf.transform.translation.y])
+        d = np.array([center[0] - cam[0], center[1] - cam[1]])
+        n = float(np.linalg.norm(d))
+        if n < 1e-6:
+            return center
+        out = np.array(center, dtype=float)
+        out[:2] += (NOMINAL_SIZES['can'][0] / 2.0) * d / n
         return out
 
     @staticmethod
@@ -162,11 +226,54 @@ class TaskManager(MoveItTask):
         x0, x1, y0, y1 = BASKET_ZONE
         return x0 <= center[0] <= x1 and y0 <= center[1] <= y1
 
-    def wait_for_target(self, timeout):
-        """等一个"某条手臂够得着"的检测结果，取最近的那个。返回 (side, item) 或 None。
+    def place_reachable(self, side, place):
+        """几何粗筛：这条手臂能不能把东西放到 place（真正能否放置还要 IK 校验）。"""
+        if place == 'basket':
+            p = np.array([0.78, 0.43, PLACE_TARGETS['basket']['drop_z']])
+            return float(np.linalg.norm(p - SHOULDER[side])) <= REACH
+        surface = PLACE_TARGETS['tray']['surface_z']
+        drop_z = surface + TRAY_RELEASE_GAP + OBJ_BOTTOM_BELOW_TCP
+        best = 1e9
+        for ox, oy in TRAY_GRID:
+            wx, wy = TRAY_CENTER_WORLD[0] + ox, TRAY_CENTER_WORLD[1] + oy
+            lx, ly = world_to_base(self.pose_map, wx, wy)[:2]
+            d = float(np.linalg.norm(np.array([lx, ly, drop_z]) - SHOULDER[side]))
+            best = min(best, d)
+        return best <= REACH + 0.03
 
-        工位 A 桌上都在左臂侧（+y）→ 选 left；工位 B 台面上相机能看到的那个
-        （易拉罐在 -y 侧）是右臂够得着 → 选 right。"""
+    def pick_arm_for(self, center, place, outside=()):
+        """任务分配：抓取可达 + 放置可达，两者都满足才把目标分给这条手臂。
+
+        踩过的坑：之前只看"抓取距离"，绿圆柱分给了更近的右臂，但右臂根本够不到
+        左侧的收纳筐（胸口到筐 1.1 m）→ above IK 失败。机械臂必须能完成
+        抓 -> 搬 -> 放 整条链，它才有资格接这个目标。
+        """
+        for side in ('left', 'right'):
+            if side in outside:
+                continue
+            if float(np.linalg.norm(center - SHOULDER[side])) > REACH:
+                continue
+            if not self.place_reachable(side, place):
+                continue
+            return side
+        return None
+
+    def _is_handled(self, name, center):
+        """这个检测是不是已经搬走/放下的那个物体（按世界位置比，而不是按类别名一刀切）。"""
+        rec = self.moved_objects[self.station].get(name)
+        if rec is None:
+            return False
+        wx, wy = base_to_world(self.pose_map, center[0], center[1])[:2]
+        return math.hypot(wx - rec[0], wy - rec[1]) < 0.12
+
+    def wait_for_target(self, timeout, require_reach=True):
+        """等一个高置信检测。require_reach=True 时还要求有手臂能完成 抓取+放置。
+
+        0.85 是实测阈值：工位 A/B 正常视角下真实目标 0.94~0.97；目标在画面边缘/被挡时
+        YOLO 会给出 0.62~0.80 的"半猜"结果（曾在工位 B 误检出一个 0.77 的假 can，
+        机器人真的去抓了空气）。require_reach=False 给 look_around 扫视用：
+        转过去先"看见"，再按换算回工作位后的坐标判手臂可达性。"""
+        place = 'basket' if self.station == 'a' else 'tray'
         deadline = time.time() + timeout
         while time.time() < deadline:
             self.spin_for(0.2)
@@ -174,25 +281,37 @@ class TaskManager(MoveItTask):
                 continue
             candidates = []
             for item in self.detection_list():
-                if self.station == 'a' and self._in_basket(item[2]):
+                name, score, center, size = item
+                if score < 0.85 or name not in STATION_CLASSES.get(self.station, set()):
                     continue
-                if not (0.45 <= item[2][2] <= 0.70):
+                if self.station == 'a' and self._in_basket(center):
                     continue
-                if any(np.hypot(item[2][0] - bx, item[2][1] - by) < 0.05
+                if not (0.45 <= center[2] <= 0.70):
+                    continue
+                # 每个工位每类只有一个物体：一旦搬走/放下，这一类就再也不当目标。
+                # （不能只看"位置变了没有"：放下后相机还能看到筐里/被手臂半挡的同色方块，
+                #   掩码中心偏 0.3 m，曾被当成新目标又去抓了一次空气。）
+                if name == self.holding_name or name in self.moved_objects[self.station]:
+                    continue
+                if any(np.hypot(center[0] - bx, center[1] - by) < 0.05
                        for bx, by in self.bad_targets):
                     continue
-                # 先用左臂（够得着就算）；左臂够不着才轮到右臂。
-                # （之前按"离哪个肩近"选：工位 A 的绿圆柱离右肩 0.81 < 左肩 0.85 → 给右臂了，
-                #   结果右臂对"筐上方"那段 IK 解不出来 → 绿圆柱一直抓不走。）
-                for side in ('left', 'right'):
-                    d = float(np.linalg.norm(item[2] - SHOULDER[side]))
-                    if d <= REACH_LEFT:
-                        candidates.append((d, side, item))
-                        break
+                if not require_reach:
+                    candidates.append((float(score), None, item))
+                    continue
+                side = self.pick_arm_for(center, place)
+                if side is None:
+                    continue
+                d = float(np.linalg.norm(center - SHOULDER[side]))
+                candidates.append((d, side, item))
             if candidates:
-                candidates.sort(key=lambda c: c[0])
-                _, side, item = candidates[0]
-                return (side, item)
+                if require_reach:
+                    candidates.sort(key=lambda c: c[0])
+                    _, side, item = candidates[0]
+                    return (side, item)
+                candidates.sort(key=lambda c: -c[0])
+                _, _, item = candidates[0]
+                return (None, item)
         return None
 
     def rotate_base(self, delta_yaw, timeout=20.0):
@@ -217,64 +336,199 @@ class TaskManager(MoveItTask):
         self.spin_for(0.4)
         return True
 
-    def look_around(self, timeout):
-        """找目标：原地看 -> 手臂收回 STOW（别挡相机）再看 -> 底盘左右各摆 ~15° 扫死角。
+    def micro_shift_base(self, dx, speed=0.05, timeout=10.0, budget=True):
+        """沿当前车头方向缓慢平移 |dx| 米（odom 闭环）。用于"够不着放置点"时把底盘挪近。
 
-        用户提的："没有识别到目标时，左右移动一下头部相机，看看遗漏的死角/被挡住的视角；
-        如果还没有，就认为桌面清干净了。" 我们的头部是固定相机（没有云台），
-        所以用"收臂 + 原地小幅转向"来代替"摆头"。"""
+        只做纯平移、不转向；动之前必须先把手臂收好（调用方负责）。
+        动完更新 pose_map 并重铺 PlanningScene（世界里的桌子/筐不动，base_link 动了，
+        所以它们在 base_link 下的坐标全变了）。返回实际前进距离（米，带符号）或 None。
+        """
+        start = self.odom_pose()
+        if start is None:
+            return None
+        old_map = self.pose_map
+        c0, s0 = math.cos(start[2]), math.sin(start[2])
+        tx = start[0] + c0 * dx
+        ty = start[1] + s0 * dx
+        sgn = 1.0 if dx >= 0 else -1.0
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            pose = self.odom_pose()
+            if pose is None:
+                break
+            rem = math.hypot(tx - pose[0], ty - pose[1])
+            if rem < 0.008:
+                break
+            tw = Twist()
+            tw.linear.x = sgn * min(speed, 0.03 + 0.8 * rem)
+            self.cmd_pub.publish(tw)
+            self.spin_for(0.05)
+        self.cmd_pub.publish(Twist())
+        self.spin_for(0.4)
+        end = self.odom_pose()
+        if end is None:
+            return None
+        moved = sgn * math.hypot(end[0] - start[0], end[1] - start[1])
+        cm, sm = math.cos(old_map[2]), math.sin(old_map[2])
+        self.pose_map = (old_map[0] + cm * (end[0] - start[0]) - sm * (end[1] - start[1]),
+                         old_map[1] + sm * (end[0] - start[0]) + cm * (end[1] - start[1]),
+                         old_map[2])
+        if budget:
+            self.shift_count += 1
+        print('  底盘微调: 目标 %+.3f m，实际 %+.3f m -> pose_map=(%.3f, %.3f, %.3f)' %
+              (dx, moved, self.pose_map[0], self.pose_map[1], self.pose_map[2]))
+        self.set_station_scene(self.station)
+        return moved
+
+    def look_around(self, timeout):
+        """找目标：原地看 -> 收臂再看 -> 旋转底盘扫视（工位 A ±15°，工位 B 扫 ±15°/±30° 一整圈）。
+
+        头部是固定相机（水平视场 60°）：工位 B 三件物体在 0.66 m 处横向铺开
+        -0.45~+0.62 m（±34°~43°），原地根本看不全，必须转底盘扫。
+        工位 B 车头离橱柜只有 ~0.2 m：扫大角度前先倒退 0.15 m、扫完开回工作位，
+        否则 STOW 手臂（外伸 0.74 m）转 ±30° 会扫到橱柜。
+        工位 B 的扫视还顺便收集 ≥2 个地标（不同视角按 odom 转角折算回工作位）→ Kabsch
+        修正 pose_map（含 yaw），否则 AMCL 在工位 B 常差 0.1~0.15 m，托盘落点会压到把手。
+        """
         target = self.wait_for_target(timeout)
         if target is not None:
             return target
 
         print('  → 原地没看到目标：先把手臂收回 STOW（别挡相机）再找')
-        self.stow_arm()
+        if not self.stow_arm():
+            print('  ! 收臂失败 —— 不带着伸出的手臂转底盘扫视（跳过扫视，避免扫到橱柜）')
+            return None
         target = self.wait_for_target(3.0)
         if target is not None:
             return target
 
-        offset = 0.0
-        for d in (0.26, -0.52, 0.26):        # +15° -> -15° -> 回原位
-            print('  → 底盘转 %+.0f° 再看' % math.degrees(d))
-            self.rotate_base(d)
-            offset += d
-            target = self.wait_for_target(3.0)
-            if target is not None:
-                if abs(offset) > 1e-6:
-                    self.rotate_base(-offset)   # 转回原朝向
-                side, item = target
-                name, score, center, size = item
-                # 检测结果是"转过的 base_link"下的，转回原朝向后要绕 z 转回来
-                c, s = math.cos(offset), math.sin(offset)
-                center = np.array([c * center[0] - s * center[1],
-                                   s * center[0] + c * center[1], center[2]])
-                # 选臂要在"转回原朝向之后"的坐标下重新判（转着的时候判会把左臂目标误判给右臂）
-                for cand_side in ('left', 'right'):
-                    if float(np.linalg.norm(center - SHOULDER[cand_side])) <= REACH_LEFT:
-                        side = cand_side
+        place = 'basket' if self.station == 'a' else 'tray'
+        full_sweep = (self.station == 'b')
+
+        # 扫视要不要先倒退：橱柜前沿在世界 x=3.75，STOW 手臂转 ±30° 时最前伸到
+        # 车体中心前 0.48 m → pose.x <= 3.225 时原地转是安全的（最近一次到站 3.205，
+        # 距柜 0.55 m，余量 7 cm）；更靠前才退 0.08 m。倒退会让物体更远、检测分更低。
+        backed = 0.0
+        if full_sweep and self.pose_map[0] > 3.225:
+            moved = self.micro_shift_base(-0.08, budget=False)
+            if moved is not None and abs(moved) > 0.01:
+                backed = -moved          # moved<0，backed = 倒退的距离
+            print('  扫视前倒退 %.2f m' % backed)
+
+        offsets = (0.26, 0.52, 0.0, -0.26, -0.52, 0.0) if full_sweep else (0.26, -0.26, 0.0)
+        cur = 0.0
+        yaw_ref = None
+        p0 = self.odom_pose()
+        if p0 is not None:
+            yaw_ref = p0[2]
+        found = None
+        obs = {}
+        for want in offsets:
+            d = want - cur
+            if abs(d) > 1e-6:
+                print('  → 底盘转到 %+.0f° 再看' % math.degrees(want))
+                self.rotate_base(d)
+            cur = want
+            # 用实测 odom yaw 而不是指令累加值：rotate_base 每次有 ~0.02 rad 容差，
+            # 六次累积下来能把地标坐标转偏 4~5 cm（实测过），Kabsch 的 x 会差 0.3 m。
+            pn = self.odom_pose()
+            cur_eff = wrap_angle(pn[2] - yaw_ref) if (pn is not None and yaw_ref is not None) else cur
+            self.detections = None           # 丢掉转动前的旧检测
+            items = []
+            t_end = time.time() + 2.5
+            while time.time() < t_end:
+                self.spin_for(0.2)
+                if self.detections is not None and time.time() - self.detections_time < 0.6:
+                    items = self.detection_list()
+                    if items:
                         break
-                return side, (name, score, center, size)
-        if abs(offset) > 1e-6:
-            self.rotate_base(-offset)
-        print('  → 收臂 + 左右扫过都没目标：认为桌面已清空')
-        return None
+            if not items:
+                continue
+            c, s = math.cos(cur_eff), math.sin(cur_eff)
+            for name, score, center, size in items:
+                if (score < 0.85 or name not in STATION_CLASSES.get(self.station, set())
+                        or not (0.45 <= center[2] <= 0.70)):
+                    continue
+                # 当前帧是"倒退后、偏转 cur_eff"的 base_link → 换算回工作位 base_link：
+                # 先绕 z 转回原朝向；车倒退 backed 后物体在车体系里 x 变大 backed，
+                # 所以最后要减去 backed（第一次写成了加，Kabsch 把 x 拉偏 0.29 m）。
+                cw = np.array([c * center[0] - s * center[1],
+                               s * center[0] + c * center[1], center[2]])
+                cw = cw - np.array([backed, 0.0, 0.0])
+                ez = expected_center_z(self.station, name)
+                if (ez is not None and abs(center[2] - ez) <= 0.045
+                        and name not in self.moved_objects[self.station]):
+                    if name not in obs or score > obs[name][0]:
+                        obs[name] = (score, cw)
+                if found is not None:
+                    continue
+                if name == self.holding_name or name in self.moved_objects[self.station]:
+                    continue
+                side = self.pick_arm_for(center, place)   # 用当前(倒退+偏转)帧判可达
+                if side is None:
+                    continue
+                found = (side, (name, score, cw, size))
+                print('    在偏转 %+.0f° 看到 %s(%.2f) → 工作位坐标 [%.3f %.3f %.3f]' %
+                      (math.degrees(cur_eff), name, score, cw[0], cw[1], cw[2]))
+            if found is not None and not full_sweep:
+                break
+        pend = self.odom_pose()
+        cur_end = wrap_angle(pend[2] - yaw_ref) if (pend is not None and yaw_ref is not None) else cur
+        if abs(cur_end) > 1e-6:
+            self.rotate_base(-cur_end)
+        if backed > 0.005:
+            moved = self.micro_shift_base(backed, budget=False)
+            print('  扫完开回工作位 (目标 %.2f m，实际 %+.2f)' %
+                  (backed, moved if moved is not None else 0.0))
+        if full_sweep and len(obs) >= 2:
+            centers = {k: v[1] for k, v in obs.items()}
+            new_pose = self.refine_pose_from_centers(self.station, centers, self.pose_map)
+            if new_pose != self.pose_map:
+                self.pose_map = new_pose
+                self.set_station_scene(self.station)
+        if found is None:
+            print('  → 收臂 + 左右扫过都没目标：认为桌面已清空')
+            return None
+        side, (name, score, cw, size) = found
+        side2 = self.pick_arm_for(cw, place)
+        if side2 is None:
+            print('    位姿修正后 %s 不满足"抓+放"可达，先放弃' % name)
+            return None
+        found = (side2, (name, score, cw, size))
+        # 回到原朝向/工作位后，如果正视角也能看到，用正视角的新坐标（更准）
+        self.detections = None
+        fresh = self.wait_for_target(2.5)
+        if fresh is not None:
+            return fresh
+        return found
 
     # --------------------------- PlanningScene ---------------------------
     def set_station_scene(self, station):
-        """换工位：删掉另一个工位的碰撞体，把本站的盒子发进 PlanningScene。
+        """换工位/底盘微调后：删掉另一个工位的碰撞体，把本站的盒子发进 PlanningScene。
 
         STATION_OBJECTS 里的坐标是"假设机器人准确停在 NOMINAL_POSE"时的 base_link 值。
-        到站后用 self.pose_map（视觉微调后的位姿）折算：名义 base -> 世界 -> 当前 base。"""
+        用 self.pose_map（AMCL/视觉微调/微调底盘之后的位姿）折算：名义 base -> 世界 -> 当前 base。
+        已经搬走或已经放进筐/托盘的物体（moved_objects[station]）不能再摆回桌面；
+        当前正抓在手里的（holding_name）也不重发，否则会把 attached object 顶掉。"""
         for other, objects in STATION_OBJECTS.items():
             if other == station:
                 continue
             for obj_id, _size, _center in objects:
                 self.remove_world_box(obj_id)
+        moved = self.moved_objects[station]
+        skip = set(moved.keys())
+        if self.holding_name:
+            skip.add(self.holding_name)
         nominal = NOMINAL_POSE[station]
         for obj_id, size, center in STATION_OBJECTS[station]:
+            if obj_id in skip:
+                continue
             wx, wy, wz = base_to_world(nominal, center[0], center[1], center[2])
             local = world_to_base(self.pose_map, wx, wy, wz)
             self.add_world_box(obj_id, [float(v) for v in local], size)
+        for obj_id, (wx, wy, z_base, size) in moved.items():
+            local = world_to_base(self.pose_map, wx, wy, z_base)
+            self.add_world_box(obj_id, [float(local[0]), float(local[1]), float(z_base)], size)
 
     def map_pose(self):
         """从 TF 读 AMCL 给的 map->base_footprint 位姿 (x, y, yaw)。"""
@@ -287,9 +541,58 @@ class TaskManager(MoveItTask):
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         return (t3.x, t3.y, yaw)
 
+    def refine_pose_from_centers(self, station, centers, prior):
+        """用扫视汇集的 {地标名: base_link(工作位) 坐标} 做 2D 刚体位姿修正（含 yaw）。
+
+        与 refine_pose（到站瞬间单视角最多 1~2 个地标）不同：这里的地标来自 ±15°/±30°
+        多个视角，按 odom 转角换算回工作位后拼在一起 —— 工位 B 在正视角下三件物体全在
+        60° 视场外（0.66 m 处横向铺开 -0.45~+0.62 m），所以必须扫一圈才能凑齐 ≥2 个地标。
+        """
+        pairs = []
+        for lname, wx, wy in STATION_LANDMARKS.get(station, []):
+            if lname in centers:
+                pairs.append((np.asarray(centers[lname][:2], dtype=float),
+                              np.array([wx, wy], dtype=float), lname))
+        if len(pairs) < 2:
+            print('  视觉位姿：只看到 %d 个地标，不足以修 yaw，沿用先验' % len(pairs))
+            return prior
+        for i in range(len(pairs)):
+            for j in range(i + 1, len(pairs)):
+                dd = abs(float(np.linalg.norm(pairs[i][0] - pairs[j][0])) -
+                         float(np.linalg.norm(pairs[i][1] - pairs[j][1])))
+                print('  视觉位姿：地标 %s-%s 间距误差 %.3f m（<=0.05 才可信）' %
+                      (pairs[i][2], pairs[j][2], dd))
+                if dd > 0.05:
+                    return prior
+        A = np.array([p[0] for p in pairs])
+        B = np.array([p[1] for p in pairs])
+        Ac = A - A.mean(0)
+        Bc = B - B.mean(0)
+        theta = math.atan2(float(np.sum(Ac[:, 0] * Bc[:, 1] - Ac[:, 1] * Bc[:, 0])),
+                           float(np.sum(Ac[:, 0] * Bc[:, 0] + Ac[:, 1] * Bc[:, 1])))
+        cc, ss = math.cos(theta), math.sin(theta)
+        tvec = B.mean(0) - np.array([cc * A.mean(0)[0] - ss * A.mean(0)[1],
+                                     ss * A.mean(0)[0] + cc * A.mean(0)[1]])
+        pose = (float(tvec[0]), float(tvec[1]), theta)
+        resid = max(np.linalg.norm(world_to_base(pose, p[1][0], p[1][1])[:2] - p[0]) for p in pairs)
+        shift = math.hypot(pose[0] - prior[0], pose[1] - prior[1])
+        dyaw = abs(wrap_angle(pose[2] - prior[2]))
+        print('  视觉位姿(%d 地标): 残差 %.3f m，相对先验平移 %.3f m / yaw %.3f rad' %
+              (len(pairs), resid, shift, dyaw))
+        if resid <= 0.04 and shift <= 0.40 and dyaw <= 0.25:
+            print('  先验 = (%.3f, %.3f, %.3f rad) → 修正 = (%.3f, %.3f, %.3f rad)' %
+                  (prior[0], prior[1], prior[2], pose[0], pose[1], pose[2]))
+            return pose
+        print('  ! 视觉位姿不可信，沿用先验')
+        return prior
+
     def refine_pose(self, station, prior):
-        """到站后用 YOLO 检测做"视觉微调"：已知地标的世界坐标 + 它们在 base_link 下的 3D 位置
-        -> 2D 刚体最小二乘（Kabsch）反推机器人位姿。检测到 >=2 个地标时连 yaw 一起修。"""
+        """到站后用 YOLO 检测做视觉微调。
+
+        只用高置信（>=0.85）地标；>=2 个时先检查"检测到的两两间距"和真值是否一致，
+        Kabsch 出来的残差/修正量过大就退回单地标只修平移（yaw 保持 AMCL）。
+        踩过的坑：2 个地标里有一个分数 0.8、中心偏了 10+ cm，Kabsch 把位姿带偏 0.37 m，
+        结果托盘落点 IK 全失败。"""
         got = []
         deadline = time.time() + 6.0
         while time.time() < deadline:
@@ -303,19 +606,29 @@ class TaskManager(MoveItTask):
             return prior
 
         pairs = []
-        for name, score, center, size in got:
-            for lname, wx, wy in STATION_LANDMARKS.get(station, []):
-                if lname != name:
+        for lname, wx, wy in STATION_LANDMARKS.get(station, []):
+            pred = world_to_base(prior, wx, wy)[:2]
+            best = None
+            for name, score, center, size in got:
+                if name != lname or score < 0.85:
                     continue
-                pred = world_to_base(prior, wx, wy)
-                if math.hypot(pred[0] - center[0], pred[1] - center[1]) < 0.8:
-                    pairs.append((np.array(center[:2], dtype=float), np.array([wx, wy])))
-                    break
+                d = float(np.linalg.norm(pred - center[:2]))
+                if d < 0.45 and (best is None or d < best[0]):
+                    best = (d, float(score), np.array(center[:2], dtype=float))
+            if best is not None:
+                pairs.append((best[2], np.array([wx, wy], dtype=float), best[1], lname))
         if not pairs:
-            print("  ! 视觉微调：检测到的物体和地标对不上，沿用先验位姿")
+            print("  ! 视觉微调：没有高置信地标（或与先验差太远），沿用先验位姿")
             return prior
 
+        use_two = False
         if len(pairs) >= 2:
+            dd = abs(float(np.linalg.norm(pairs[0][0] - pairs[1][0])) -
+                     float(np.linalg.norm(pairs[0][1] - pairs[1][1])))
+            print("  视觉微调：2 地标间距误差 %.3f m（<=0.05 才用来定 yaw）" % dd)
+            use_two = dd <= 0.05
+
+        if use_two:
             A = np.array([p[0] for p in pairs])
             B = np.array([p[1] for p in pairs])
             Ac = A - A.mean(0)
@@ -326,18 +639,39 @@ class TaskManager(MoveItTask):
             tvec = B.mean(0) - np.array([cc * A.mean(0)[0] - ss * A.mean(0)[1],
                                          ss * A.mean(0)[0] + cc * A.mean(0)[1]])
             pose = (float(tvec[0]), float(tvec[1]), theta)
-        else:
-            a, b = pairs[0]
-            x, y, yaw = prior
-            cc, ss = math.cos(yaw), math.sin(yaw)
-            px = x + cc * a[0] - ss * a[1]
-            py = y + ss * a[0] + cc * a[1]
-            pose = (x + (b[0] - px), y + (b[1] - py), yaw)
+            resid = max(np.linalg.norm(world_to_base(pose, b[0], b[1])[:2] - a) for a, b in pairs)
+            shift = math.hypot(pose[0] - prior[0], pose[1] - prior[1])
+            dyaw = abs(wrap_angle(pose[2] - prior[2]))
+            print("    2 地标 Kabsch: 残差 %.3f m，相对先验平移 %.3f m / yaw %.3f rad" %
+                  (resid, shift, dyaw))
+            if resid <= 0.04 and shift <= 0.35 and dyaw <= 0.20:
+                print("  视觉微调: %d 个地标" % len(pairs))
+                print("    先验(AMCL)  = (%.3f, %.3f, %.3f rad)" % prior)
+                print("    视觉修正后  = (%.3f, %.3f, %.3f rad)" % pose)
+                return pose
+            print("  ! 2 地标结果不可信（残差/修正量过大）→ 退回单地标只修平移")
 
-        resid = max(np.linalg.norm(world_to_base(pose, b[0], b[1])[:2] - a) for a, b in pairs)
-        print("  视觉微调: %d 个地标" % len(pairs))
+        best = max(pairs, key=lambda p: p[2])
+        a, b, _score, lname = best
+        x, y, yaw = prior
+        cc, ss = math.cos(yaw), math.sin(yaw)
+        px = x + cc * a[0] - ss * a[1]
+        py = y + ss * a[0] + cc * a[1]
+        dx_fix, dy_fix = b[0] - px, b[1] - py
+        shift = math.hypot(dx_fix, dy_fix)
+        if shift > 0.60:
+            print("  ! 单地标修正量 %.3f m 太大，沿用先验位姿" % shift)
+            return prior
+        if shift > 0.10:
+            # 单地标只能修平移，检测中心本身有几个 cm 的偏差；修正量太大时只走一部分，
+            # 避免把一个可信的 AMCL 位姿反而拉偏（h_run: 一步修 0.22 m 把托盘拉出右臂可达范围）
+            k = 0.10 / shift
+            dx_fix, dy_fix = dx_fix * k, dy_fix * k
+            shift = 0.10
+        pose = (x + dx_fix, y + dy_fix, yaw)
+        print("  视觉微调: 1 个地标（%s，只修平移，修正 %.3f m）" % (lname, shift))
         print("    先验(AMCL)  = (%.3f, %.3f, %.3f rad)" % prior)
-        print("    视觉修正后  = (%.3f, %.3f, %.3f rad)  最大残差 %.3f m" % (pose[0], pose[1], pose[2], resid))
+        print("    视觉修正后  = (%.3f, %.3f, %.3f rad)" % pose)
         return pose
 
     # ------------------------------ 底层移动 ------------------------------
@@ -478,114 +812,172 @@ class TaskManager(MoveItTask):
         return self.drive_to(ox, oy, yaw=oyaw, timeout=120.0, tol_xy=0.04, tol_yaw=0.06)
 
     # ------------------------------ 抓放 ------------------------------
+    def _solve_place_pair(self, side, above, drop, quat, seed_above=None):
+        """IK + 状态有效性校验一个 (above, drop) 垂直对。
+
+        返回 ((q_above, q_drop), '') 或 (None, 失败原因)。
+        只过 IK 不够：托盘正前方 x≈0.67 的落点，upper_arm 会贴到 torso（state_valid 报
+        ('left_upper_arm_link','torso_link')），IK 有解但放不下去（Cartesian 只走 58%）。"""
+        base_seed = np.array(SEED[side])
+        seeds = ([np.asarray(seed_above, dtype=float)] if seed_above is not None else []) + [base_seed]
+        qa = None
+        for sd in seeds:
+            qa = self.ik_tcp(side, above, quat, seed=sd, fingers=GRIP_OPEN)
+            if qa is not None:
+                break
+        if qa is None:
+            return None, 'above IK'
+        qd = self.ik_tcp(side, drop, quat, seed=qa, fingers=GRIP_OPEN)
+        if qd is None:
+            qd = self.ik_tcp(side, drop, quat, seed=base_seed, fingers=GRIP_OPEN)
+        if qd is None:
+            return None, 'drop IK'
+        va, ca = self.state_valid(side, qa, fingers=GRIP_OPEN)
+        if not va:
+            return None, 'above 碰撞 %s' % [c[1] for c in ca[:2]]
+        vd, cd = self.state_valid(side, qd, fingers=GRIP_OPEN)
+        if not vd:
+            return None, 'drop 碰撞 %s' % [c[1] for c in cd[:2]]
+        return (qa, qd), ''
+
+    def place_candidates(self, side, place, quat):
+        """生成"垂直放下"的放置候选：above 与 drop 同一 xy、高 PLACE_ABOVE_DZ。
+
+        每个候选先过 IK + state_valid（above / drop 都要无碰撞），再按离该肩距离排序。
+        关键教训：
+          * 以前 above 写死 (dx-0.03, dy-0.08)：第 3 个落点斜线下降卡在 57%（关节限位）；
+          * 托盘落点 x≈0.67 处 IK 有解，但 upper_arm 贴着 torso（碰撞）→ 必须 state_valid。"""
+        out = []
+        why = []
+        if place == 'basket':
+            drop_z = PLACE_TARGETS['basket']['drop_z']
+            for nx, ny in BASKET_SLOTS:
+                if any(math.hypot(nx - ux, ny - uy) < BASKET_SLOT_MIN_SEP
+                       for ux, uy in self.basket_used):
+                    continue
+                wx, wy = base_to_world(NOMINAL_POSE['a'], nx, ny)[:2]
+                lx, ly = world_to_base(self.pose_map, wx, wy)[:2]
+                drop = np.array([lx, ly, drop_z])
+                if float(np.linalg.norm(drop - SHOULDER[side])) > REACH + 0.02:
+                    why.append('(%s) 超出可达' % ((nx, ny),)); continue
+                above = np.array([lx, ly, drop_z + PLACE_ABOVE_DZ])
+                res, msg = self._solve_place_pair(side, above, drop, quat)
+                if res is None:
+                    why.append('(%s) %s' % ((nx, ny), msg)); continue
+                out.append(dict(above=above, drop=drop, q_above=res[0], q_drop=res[1],
+                                slot=(nx, ny), world_xy=(wx, wy)))
+            if not out and why:
+                print('  [basket] 无可存放点: ' + '; '.join(why))
+            return out
+
+        surface = PLACE_TARGETS['tray']['surface_z']
+        drop_z = surface + TRAY_RELEASE_GAP + OBJ_BOTTOM_BELOW_TCP
+        cand = []
+        for ox, oy in TRAY_GRID:
+            wx, wy = TRAY_CENTER_WORLD[0] + ox, TRAY_CENTER_WORLD[1] + oy
+            if any(math.hypot(wx - ux, wy - uy) < TRAY_SLOT_MIN_SEP
+                   for ux, uy in self.tray_used):
+                continue
+            lx, ly = world_to_base(self.pose_map, wx, wy)[:2]
+            drop = np.array([lx, ly, drop_z])
+            d = float(np.linalg.norm(drop - SHOULDER[side]))
+            if d > REACH + 0.02:
+                continue
+            cand.append((d, lx, ly, wx, wy))
+        cand.sort(key=lambda c: c[0])
+        for d, lx, ly, wx, wy in cand[:12]:
+            drop = np.array([lx, ly, drop_z])
+            above = np.array([lx, ly, drop_z + PLACE_ABOVE_DZ])
+            res, msg = self._solve_place_pair(side, above, drop, quat)
+            if res is None:
+                why.append('(%.2f,%.2f) %s' % (lx, ly, msg)); continue
+            out.append(dict(above=above, drop=drop, q_above=res[0], q_drop=res[1],
+                            slot=None, world_xy=(wx, wy)))
+            if len(out) >= 6:
+                break
+        if not out:
+            print('  [tray] 无可存放点: ' + '; '.join(why[:4]))
+        return out
+
     def pick_and_place(self, target, place):
         """抓一个目标 -> 放到 place（'basket' | 'tray'）。返回 True/False。"""
         side, item = target
         name, score, center, size = item
         self.last_side = side
         quat = top_down_quat(0.0)
-        bottom = center[2] - size[2] / 2.0
-        grasp_z = bottom + FINGER_BELOW_TCP + 0.010
-        pre = np.array([center[0], center[1], grasp_z + 0.12])
-        grasp = np.array([center[0], center[1], grasp_z])
-        lift = np.array([center[0], center[1], grasp_z + 0.15])
-
-        if place == 'basket':
-            dx, dy = BASKET_DROPS[self.place_count % len(BASKET_DROPS)]
-            self.place_count += 1
-            drop = np.array([dx, dy, PLACE_TARGETS['basket']['drop_z']])
-            above = np.array([dx - 0.03, dy - 0.08, 0.80])
-        else:
-            # 托盘的世界位置已知；用视觉微调后的 pose_map 折算到 base_link；多个物体换落点
-            twx, twy = TRAY_DROPS_WORLD[self.tray_count % len(TRAY_DROPS_WORLD)]
-            self.tray_count += 1
-            ax, ay, _ = world_to_base(self.pose_map, twx, twy)
-            drop_z = PLACE_TARGETS['tray']['surface_z'] + size[2] / 2.0 + 0.016
-            above = np.array([ax, ay, drop_z + 0.15])
-            drop = np.array([ax, ay, drop_z])
-
         print('  target %s [%s] score=%.2f center=[%.3f %.3f %.3f]' %
               (name, side, score, center[0], center[1], center[2]))
 
-        # ---- IK（MoveIt /compute_ik）----
-        sols = {}
+        # ---- 0) 先确认"放到 place"有解（垂直 above/drop 成对 + IK），再决定抓不抓 ----
+        cands = self.place_candidates(side, place, quat)
+        if not cands and self.shift_count < 2:
+            print('  ! [%s] 臂当前站位没有可行的放置解 → 收臂、底盘向桌面挪近 6 cm 再算' % side)
+            self.stow_arm(side)
+            moved = self.micro_shift_base(0.06)
+            if moved is not None and abs(moved) > 0.01:
+                center = center - np.array([moved, 0.0, 0.0])
+                cands = self.place_candidates(side, place, quat)
+        if not cands:
+            self.bad_targets.append((float(center[0]), float(center[1])))
+            print('  ! 当前站位找不到可放置的落点 → 先拉黑这个目标')
+            return False
+
+        # ---- 1) 抓取链 IK：pregrasp -> grasp -> lift ----
+        # 检测中心的 z 有几 mm 噪声（曾经 0.628 vs 桌面理论 0.633 → 抓取后附着盒子的底面
+        # 比桌面还低 5 mm → 状态一 attach 就"碰撞"，LIFT 笛卡尔 fraction=0，手臂卡在桌上）。
+        # 物体立在台面上，中心高度 = 台面 + 半高 是已知的，直接用它。
+        ez = expected_center_z(self.station, name)
+        if ez is not None:
+            center = np.array([center[0], center[1], ez])
+        bottom = center[2] - size[2] / 2.0
+        grasp_z = bottom + OBJ_BOTTOM_BELOW_TCP
+        pre = np.array([center[0], center[1], grasp_z + 0.12])
+        grasp = np.array([center[0], center[1], grasp_z])
         seed = np.array(SEED[side])
 
-        def solve(point, label, fallback=False):
-            """用上一个解当种子解 IK；fallback=True 时解不出来再用固定种子 SEED[side] 试一次。
-
-            pregrasp→grasp→lift 要分支连续（笛卡尔直线段），所以不让 fallback；
-            above/drop 本来就靠 OMPL 飞过去，分支不一致没关系 —— 绿圆柱那次 lift 用了
-            +0.10 的低抬升之后，从那个解出发去解筐上方的 above 就解不出来了。"""
+        def solve(point, label):
             nonlocal seed
             q = self.ik_tcp(side, point, quat, seed=seed, fingers=GRIP_OPEN)
-            if q is None and fallback:
-                q = self.ik_tcp(side, point, quat, seed=np.array(SEED[side]), fingers=GRIP_OPEN)
             if q is None:
                 print('  ! IK failed: %s' % label)
-                return False
-            sols[label] = q
+                return None
             seed = q
-            return True
+            return q
 
-        for label, point in (('pregrasp', pre), ('grasp', grasp)):
-            if not solve(point, label):
-                self.bad_targets.append((float(center[0]), float(center[1])))
-                print('  → 这个目标先拉黑，下一轮 LOOK 跳过它')
-                return False
-
-        # lift：默认抬 15 cm。但伸到可达边缘的目标（比如工位 A 最远的绿圆柱，
-        # 肩到它 0.85 m）抬 15 cm 那个位姿的 IK 解不出来 —— 依次降低抬升高度，
-        # 取第一个有解的。这样"桌上的东西"能靠感知依次抓完，不会因为一个够不着的
-        # 高度就把整个工位判成"没目标了"。
-        lifted = False
-        for dz in (0.15, 0.10, 0.08, 0.06):
-            lift_try = np.array([center[0], center[1], grasp_z + dz])
-            if solve(lift_try, 'lift'):
-                lift = lift_try
-                lifted = True
-                print('  lift 高度: +%.2f m' % dz)
-                break
-        if not lifted:
+        q_pre = solve(pre, 'pregrasp')
+        q_grasp = solve(grasp, 'grasp') if q_pre is not None else None
+        q_lift = None
+        lift = None
+        if q_grasp is not None:
+            for dz in (0.15, 0.10, 0.08, 0.06):
+                lt = np.array([center[0], center[1], grasp_z + dz])
+                q = self.ik_tcp(side, lt, quat, seed=q_grasp, fingers=GRIP_OPEN)
+                if q is None:
+                    q = self.ik_tcp(side, lt, quat, seed=np.array(SEED[side]), fingers=GRIP_OPEN)
+                if q is not None:
+                    q_lift = q
+                    lift = lt
+                    print('  lift 高度: +%.2f m' % dz)
+                    break
+        if q_pre is None or q_grasp is None or q_lift is None:
+            if q_lift is None and q_grasp is not None:
+                print('  ! IK failed: lift')
             self.bad_targets.append((float(center[0]), float(center[1])))
             print('  → 这个目标先拉黑，下一轮 LOOK 跳过它')
             return False
 
-        # above：筐上方的中转点。IK 偶发解不出来（比如第 3 个筐内落点 (0.81,0.49) 对应的
-        # (0.78,0.41,0.80) 两个种子都失败）→ 换几个候选点直到有解
-        above_candidates = [above]
-        if place == 'basket':
-            above_candidates += [np.array([0.75, 0.35, 0.80]), np.array([0.78, 0.38, 0.80]),
-                                 np.array([0.74, 0.40, 0.80])]
-        got_above = False
-        for cand in above_candidates:
-            if solve(cand, 'above', fallback=True):
-                above = np.asarray(cand, dtype=float)
-                got_above = True
-                break
-        if not got_above:
-            self.bad_targets.append((float(center[0]), float(center[1])))
-            print('  → 这个目标先拉黑，下一轮 LOOK 跳过它')
-            return False
-
-        if not solve(drop, 'drop', fallback=True):
-            self.bad_targets.append((float(center[0]), float(center[1])))
-            print('  → 这个目标先拉黑，下一轮 LOOK 跳过它')
-            return False
-
+        # ---- 2) 抓 ----
         print('  STEP OPEN')
         self.grip(side, GRIP_OPEN, 1.0)
 
         print('  STEP PREGRASP (OMPL)')
-        traj = self.plan_joint_goal(side, sols['pregrasp'])
+        traj = self.plan_joint_goal(side, q_pre)
         if traj is None or not self.exec_arm(side, traj):
             return False
 
         print('  STEP GRASP (Cartesian)')
         traj, frac, _code = self.plan_cartesian(side, [(grasp, quat)], max_step=0.01)
         if frac < 0.99:
-            # pregrasp -> grasp 是一段 12 cm 的竖直下降，终点就在方块里（手指夹住它），
-            # 碰撞检查偶尔会判 "碰"。这里关掉碰撞检查再试一次（直线下降本身是安全的）。
             print('    fraction=%.2f -> 关掉碰撞检查重试' % frac)
             traj, frac, _code = self.plan_cartesian(side, [(grasp, quat)], max_step=0.01,
                                                     avoid_collisions=False)
@@ -598,22 +990,76 @@ class TaskManager(MoveItTask):
 
         print('  STEP ATTACH')
         self.attach_box(side, name, center, NOMINAL_SIZES.get(name, tuple(size)))
+        self.holding = True
+        self.holding_name = name
 
         print('  STEP LIFT (Cartesian)')
         traj, frac, _code = self.plan_cartesian(side, [(lift, quat)], max_step=0.01)
         print('    fraction=%.2f' % frac)
-        if frac < 0.99 or not self.exec_arm(side, traj):
-            return False
-
-        print('  STEP CARRY (OMPL)')
-        traj = self.plan_joint_goal(side, sols['above'])
+        if frac < 0.99:
+            print('    → Cartesian 抬升失败，改 OMPL 到抬升位')
+            traj = self.plan_joint_goal(side, q_lift)
         if traj is None or not self.exec_arm(side, traj):
+            print('  ! LIFT 失败（仍抓着物体）')
             return False
 
-        print('  STEP PLACE (Cartesian)')
-        traj, frac, _code = self.plan_cartesian(side, [(drop, quat)], max_step=0.01)
-        print('    fraction=%.2f' % frac)
-        if frac < 0.99 or not self.exec_arm(side, traj):
+        # ---- 3) 搬 + 放：依次尝试候选落点（OMPL 到 above + 直线下降到 drop）----
+        placed = False
+        chosen = None
+        for idx, cand in enumerate(cands):
+            # 带着物体再查一次：此时 PlanningScene 里有 AttachedCollisionObject（真实尺寸），
+            # 手指也是闭合的 —— 这是最准确的"能不能放"校验。
+            va, ca = self.state_valid(side, cand['q_above'], fingers=GRIP_CLOSE)
+            vd, cd = self.state_valid(side, cand['q_drop'], fingers=GRIP_CLOSE)
+            if not (va and vd):
+                print('  CARRY #%d 状态校验不过（above=%s drop=%s）→ 跳过' %
+                      (idx, ca[:1], cd[:1]))
+                continue
+            print('  STEP CARRY (OMPL) → above #%d [%.3f %.3f %.3f]' %
+                  (idx, cand['above'][0], cand['above'][1], cand['above'][2]))
+            traj = self.plan_joint_goal(side, cand['q_above'])
+            if traj is None or not self.exec_arm(side, traj):
+                continue
+            print('  STEP PLACE (Cartesian) → drop [%.3f %.3f %.3f]' %
+                  (cand['drop'][0], cand['drop'][1], cand['drop'][2]))
+            traj, frac, _code = self.plan_cartesian(side, [(cand['drop'], quat)], max_step=0.01)
+            print('    fraction=%.2f' % frac)
+            if frac >= 0.99 and self.exec_arm(side, traj):
+                chosen = cand
+                placed = True
+                break
+            print('    → 直线下降失败，改 OMPL 直接到同一个落点位（关节空间绕开限位）')
+            traj = self.plan_joint_goal(side, cand['q_drop'])
+            if traj is not None and self.exec_arm(side, traj):
+                chosen = cand
+                placed = True
+                break
+
+        if not placed and self.shift_count < 2:
+            print('  ! 候选落点都失败（仍抓着物体）→ 尝试抱着物体把底盘再挪近 5 cm')
+            moved = self.micro_shift_base(0.05)
+            if moved is not None and abs(moved) > 0.01:
+                for cand in self.place_candidates(side, place, quat)[:4]:
+                    va, _ca = self.state_valid(side, cand['q_above'], fingers=GRIP_CLOSE)
+                    vd, _cd = self.state_valid(side, cand['q_drop'], fingers=GRIP_CLOSE)
+                    if not (va and vd):
+                        continue
+                    traj = self.plan_joint_goal(side, cand['q_above'])
+                    if traj is None or not self.exec_arm(side, traj):
+                        continue
+                    traj, frac, _code = self.plan_cartesian(side, [(cand['drop'], quat)], max_step=0.01)
+                    print('    (微调后) fraction=%.2f' % frac)
+                    if frac >= 0.99 and self.exec_arm(side, traj):
+                        chosen = cand
+                        placed = True
+                        break
+                    traj = self.plan_joint_goal(side, cand['q_drop'])
+                    if traj is not None and self.exec_arm(side, traj):
+                        chosen = cand
+                        placed = True
+                        break
+        if not placed:
+            print('  ! 放置彻底失败（仍抓着物体，交给 ABORT 收尾）')
             return False
 
         print('  STEP OPEN (drop)')
@@ -621,16 +1067,39 @@ class TaskManager(MoveItTask):
 
         print('  STEP DETACH')
         self.detach_object(side, name)
-        self.add_world_box(name,
-                           [drop[0], drop[1], drop[2] - 0.02],
-                           NOMINAL_SIZES.get(name, tuple(size)))
+        obj_size = NOMINAL_SIZES.get(name, tuple(size))
+        drop = chosen['drop']
+        # 放到场景里的盒子按"落稳之后"的高度算（松爪时物体还悬空 2~4 cm，落下去后中心更低）。
+        # 之前用松爪瞬间的高度，can 的盒子顶面 (0.68) 比 retreat 后手指底面 (0.67) 还高
+        # 1 cm → 再规划 STOW 时 CheckStartStateCollision 报
+        # 'contact: can - right_gripper_left_finger_link'，右臂收不回来。
+        if place == 'basket':
+            rest_z = BASKET_FLOOR_Z + obj_size[2] / 2.0
+        else:
+            rest_z = PLACE_TARGETS['tray']['surface_z'] + obj_size[2] / 2.0
+        wx, wy = base_to_world(self.pose_map, drop[0], drop[1])[:2]
+        self.moved_objects[self.station][name] = (float(wx), float(wy),
+                                                  float(rest_z), obj_size)
+        self.add_world_box(name, [float(drop[0]), float(drop[1]), float(rest_z)], obj_size)
+        self.holding = False
+        self.holding_name = None
+        if place == 'basket':
+            self.basket_used.append(tuple(chosen['slot']))
+            self.place_count += 1
+        else:
+            self.tray_used.append(tuple(chosen['world_xy']))
+            self.tray_count += 1
 
         print('  STEP RETREAT (Cartesian up)')
-        traj, frac, _code = self.plan_cartesian(side, [(above, quat)], max_step=0.01)
+        traj, frac, _code = self.plan_cartesian(side, [(chosen['above'], quat)], max_step=0.01)
         if frac >= 0.99:
             self.exec_arm(side, traj)
+        else:
+            traj = self.plan_joint_goal(side, chosen['q_above'])
+            if traj is not None:
+                self.exec_arm(side, traj)
 
-        # 抓完一个**不回家**：OMPL 退到待命位（READY），A_LOOK 接着看还有没有下一个
+        # 抓完一个**不回家**：停在筐/托盘上方待命，A_LOOK 接着看下一个
         return self.park_arm()
 
     def park_arm(self, side=None):
@@ -656,9 +1125,13 @@ class TaskManager(MoveItTask):
         return self.exec_arm(side, traj)
 
     def safe_cleanup(self):
-        """ABORT 收场：张爪 + OMPL 回 STOW。"""
+        """ABORT 收场：张爪 + 解除附着 + OMPL 回 STOW。"""
         print('  cleanup: open gripper + stow (OMPL)')
         self.grip(self.last_side, GRIP_OPEN, 1.0)
+        if self.holding and self.holding_name:
+            self.detach_object(self.last_side, self.holding_name)
+            self.holding = False
+            self.holding_name = None
         self.stow_arm()
 
     # ------------------------------ 主循环 ------------------------------
@@ -704,10 +1177,25 @@ class TaskManager(MoveItTask):
                 machine.advance('ok')
 
             elif state == State.DRIVE_TO_B:
+                # 先倒车 0.35 m 再交给 Nav2：车头离餐桌只有 0.57~0.63 m，而 STOW 后
+                # 手臂外伸半径 ~0.74 m；Nav2 起步会原地转向，不倒退就会让手臂扫到桌面
+                # 把车卡住、轮子空转、odom 飘走（本次实测：odom 飘 7 m，车还在工位 A）。
+                # 同时这 0.35 m 也抵消了抓第 3 个物体前做过的底盘微调。
+                self.back_up(0.35)
                 bx, by, byaw = self.station_b
-                ok = self.navigate_to_map(bx, by, byaw)
+                # 工位 B 分两段开：先在离橱柜 ~0.95 m 的预停靠点把朝向摆正（yaw=0），
+                # 再直线前进 0.45 m 到位。之前直接给终点，RPP 沿斜线以 -0.5 rad 航向冲到
+                # 柜前再原地摆正——1.48 m 宽的手臂在柜前扫到橱柜（柜前只有 0.2 m），
+                # 把车顶歪打滑，Nav2 还报成功（真值 yaw -0.59 rad、位置偏 0.2 m，AMCL 也飘）。
+                sx, sy, syaw = bx - 0.45, by, byaw
+                print('  预停靠点 (%.2f, %.2f, yaw %.2f) → 再直线靠到 (%.2f, %.2f)' %
+                      (sx, sy, syaw, bx, by))
+                ok = self.navigate_to_map(sx, sy, syaw)
+                if ok:
+                    ok = self.navigate_to_map(bx, by, byaw)
                 if ok:
                     self.station = 'b'
+                    self.shift_count = 0
                     amcl = self.map_pose() or NOMINAL_POSE['b']
                     print('  到站 AMCL 位姿 = (%.3f, %.3f, %.3f rad)' % amcl)
                     self.pose_map = self.refine_pose('b', amcl)
