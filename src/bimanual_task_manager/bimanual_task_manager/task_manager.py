@@ -414,22 +414,115 @@ class TaskManager(MoveItTask):
         _, side, item = cands[0]
         return (side, item)
 
+    def _fresh_det_for(self, name, center_base=None, max_d=0.12, max_age=1.0):
+        """当前 /detections 里有没有该类别的新鲜检测（可选：离 center_base 不超过 max_d）。"""
+        if self.detections is None or time.time() - self.detections_time > max_age:
+            return None
+        ez = expected_center_z(self.station, name)
+        best = None
+        for (nm, sc, c, sz) in self.detection_list():
+            if nm != name or sc < 0.80:
+                continue
+            if ez is not None and abs(c[2] - ez) > 0.05:
+                continue
+            if center_base is not None and math.hypot(c[0] - center_base[0],
+                                                      c[1] - center_base[1]) > max_d:
+                continue
+            if best is None or sc > best[1]:
+                best = (nm, sc, c, sz)
+        return best
+
+    def _wait_fresh_det_for(self, name, timeout=2.0):
+        """等一帧该类别的新鲜检测（转头看之后用）。"""
+        t_end = time.time() + timeout
+        self.detections = None
+        while time.time() < t_end:
+            self.spin_for(0.15)
+            got = self._fresh_det_for(name, None, 1.0, 0.5)
+            if got is not None:
+                return got
+        return None
+
+    def refine_target_live(self, side, item):
+        """抓之前的"视觉伺服"：用当前/转头后的新鲜检测修正目标 xy。
+
+        为什么：世界模型给的位置是 EMA（多视角混合，B 站实测有 2~3 cm 误差），而张爪的手指
+        单边余量只有 1.6~2.4 cm —— 偏 2.7 cm 就会把罐子碰下台面。工位 B 的物体在 yaw=0 时
+        都在 60° 视场外，所以"转头看"：底盘转 ~25°（夹紧到 ±0.45 rad，STOW 手臂不会扫到橱柜）
+        让目标进画面 → 取一帧新鲜检测 → 转回 → 换算回工作位 base 系。"""
+        name, score, center, size = item
+        got = self._fresh_det_for(name, center, 0.12, 1.0)
+        if got is not None:
+            print('  视觉伺服: 当前帧已有 %s 新检测 → center [%.3f %.3f]（WM [%.3f %.3f]）' %
+                  (name, got[2][0], got[2][1], center[0], center[1]))
+            return (got[0], got[1], got[2], got[3])
+        dx, dy = float(center[0]), float(center[1])
+        if math.hypot(dx, dy) < 0.15:
+            return item
+        look = wrap_angle(math.atan2(dy, dx))
+        look = max(-0.45, min(0.45, look))
+        if abs(look) < 0.12:
+            return item
+        if not self.stow_arm(side):
+            print('  视觉伺服: 收臂失败 → 不转底盘，沿用 WM 位置')
+            return item
+        p0 = self.odom_pose()
+        self.rotate_base(look)
+        p1 = self.odom_pose()
+        off = wrap_angle(p1[2] - p0[2]) if (p0 is not None and p1 is not None) else look
+        got = self._wait_fresh_det_for(name, 1.8)
+        self.rotate_base(-off)
+        self._yaw_off = 0.0
+        self._publish_robot_pose()
+        if got is None:
+            print('  视觉伺服: 转头 %.0f° 也没看到 %s → 沿用 WM 位置' % (math.degrees(off), name))
+            return item
+        _, sc, c, sz = got
+        c0, s0 = math.cos(off), math.sin(off)
+        cx = c0 * c[0] - s0 * c[1]
+        cy = s0 * c[0] + c0 * c[1]
+        ez = expected_center_z(self.station, name)
+        if ez is None:
+            ez = float(c[2])
+        d = math.hypot(cx - center[0], cy - center[1])
+        if d > 0.15:
+            print('  视觉伺服: 转头看 %s 得 [%.3f %.3f] 与 WM [%.3f %.3f] 差 %.3f m → 不采用' %
+                  (name, cx, cy, center[0], center[1], d))
+            return item
+        print('  视觉伺服(转头 %+.0f°): %s center [%.3f %.3f] → [%.3f %.3f] (score %.2f)' %
+              (math.degrees(off), name, center[0], center[1], cx, cy, sc))
+        return (name, sc, np.array([cx, cy, float(ez)]), sz)
+
+    def _finalize_target(self, tgt):
+        """WM 选出的目标 → 视觉伺服修正中心 → 重新判手臂。"""
+        if tgt is None:
+            return None
+        side, item = tgt
+        place = 'basket' if self.station == 'a' else 'tray'
+        ref = self.refine_target_live(side, item)
+        side2 = self.pick_arm_for(ref[2], place)
+        if ref is not item and side2 is None:
+            print('    视觉伺服后目标超出可达范围 → 用回世界模型坐标')
+            return tgt
+        return (side2 or side, ref)
+
     def acquire_target(self):
         """LOOK 状态用：先问世界模型；没有再看一眼/扫一圈（扫视的检测同样喂给世界模型）。
 
-        世界模型节点没起时自动退回实时检测（与旧行为一致）。"""
+        世界模型节点没起时自动退回实时检测（与旧行为一致）。
+        拿到目标后先做一次"视觉伺服"（refine_target_live）再交给 pick_and_place。"""
         tgt = self.pick_from_world()
         if tgt is not None:
             print('  world_model 选目标: %s [%s] center=%s' %
                   (tgt[1][0], tgt[0], np.round(tgt[1][2], 3)))
-            return tgt
+            return self._finalize_target(tgt)
         live = self.look_around(self.look_timeout)
         self.spin_for(0.6)             # 等世界模型收完扫视最后几帧
         tgt = self.pick_from_world()
         if tgt is not None:
             print('  world_model 选目标(扫视后): %s [%s] center=%s' %
                   (tgt[1][0], tgt[0], np.round(tgt[1][2], 3)))
-            return tgt
+            return self._finalize_target(tgt)
         if live is not None:
             return live
         return None
@@ -1356,7 +1449,12 @@ class TaskManager(MoveItTask):
             return False
 
         print('  STEP CLOSE')
-        self.grip(side, GRIP_CLOSE, 1.5)
+        # 闭合目标按物体宽度选：手指内侧面间隙 = 2*(0.014 + q)（q 为 finger joint 值）。
+        # GRIP_CLOSE=0.007 → 间隙 4.2 cm：夹 5 cm 方块刚好（单边压 0.4 cm）；
+        # 夹直径 6.6 cm 的罐子就单边压进 1.2 cm —— DART 会把穿透当大接触力，罐子被"弹飞"
+        # （实测 gz 位置从 (3.90,-1.80) 飞到 (3.46,-2.95) / 掉到地上）。罐子用 q=0.017（间隙 6.2 cm，轻夹）。
+        q_close = 0.017 if name == 'can' else GRIP_CLOSE
+        self.grip(side, q_close, 1.5)
 
         print('  STEP ATTACH')
         self.attach_box(side, name, center, NOMINAL_SIZES.get(name, tuple(size)))

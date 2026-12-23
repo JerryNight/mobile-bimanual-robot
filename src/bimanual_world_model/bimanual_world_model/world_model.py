@@ -44,6 +44,18 @@ from vision_msgs.msg import Detection3DArray
 STATION_SPLIT_X = 0.0        # 世界 x<0 = 工位 A（餐桌），x>0 = 工位 B（厨房）
 HANDLED_STATES = ('in_gripper', 'in_basket', 'on_tray', 'lost')
 
+# 场景语义先验（来自 home_scene.sdf / scene_objects）：每个工位有哪些类别、立在台面上时中心多高。
+# 用途：① 过滤"这个工位不该出现的类别"（A 站曾把筐里方块误检成 can 0.87~0.90 进表）；
+#      ② 用中心高度 z 做离群过滤（B 站 ±30° 视角曾把蓝方块误检成 green_cylinder z=0.45）。
+DEFAULT_STATION_CLASSES = {
+    'a': ['red_cube', 'blue_cube', 'green_cylinder'],
+    'b': ['can', 'green_cylinder', 'blue_cube'],
+}
+DEFAULT_EXPECTED_Z = {
+    'a': {'red_cube': 0.623, 'blue_cube': 0.623, 'green_cylinder': 0.633},
+    'b': {'can': 0.580, 'green_cylinder': 0.555, 'blue_cube': 0.545},
+}
+
 
 def yaw_from_quat(q):
     return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
@@ -58,6 +70,10 @@ class WorldModel(Node):
         self.declare_parameter('ema_alpha', 0.35)
         self.declare_parameter('publish_period', 0.5)
         self.declare_parameter('station_split_x', STATION_SPLIT_X)
+        self.declare_parameter('station_classes', json.dumps(DEFAULT_STATION_CLASSES))
+        self.declare_parameter('expected_z', json.dumps(DEFAULT_EXPECTED_Z))
+        self.declare_parameter('z_tol', 0.05)
+        self.declare_parameter('track_gate', 0.35)
 
         self.min_score = float(self.get_parameter('min_score').value)
         self.match_dist = float(self.get_parameter('match_dist').value)
@@ -65,6 +81,16 @@ class WorldModel(Node):
         self.ema_alpha = float(self.get_parameter('ema_alpha').value)
         self.publish_period = float(self.get_parameter('publish_period').value)
         self.split_x = float(self.get_parameter('station_split_x').value)
+        try:
+            self.station_classes = json.loads(str(self.get_parameter('station_classes').value))
+        except Exception:
+            self.station_classes = dict(DEFAULT_STATION_CLASSES)
+        try:
+            self.expected_z = json.loads(str(self.get_parameter('expected_z').value))
+        except Exception:
+            self.expected_z = dict(DEFAULT_EXPECTED_Z)
+        self.z_tol = float(self.get_parameter('z_tol').value)
+        self.track_gate = float(self.get_parameter('track_gate').value)
 
         self.objects = []          # list[dict]
         self._next_id = 0
@@ -107,6 +133,16 @@ class WorldModel(Node):
 
     # ------------------------------------------------------------------ 感知
     def on_detections(self, msg):
+        """把一帧 /detections 融进实例表。
+
+        规则（v1.1）：
+          * 站别按 map x 划分；**每站每类只有一个实例**（场景先验），因此不再靠"最近邻 0.10 m"
+            新建重复实例 —— 之前 ±30° 视角的偏检测（偏 10~20 cm）会造出 obj_02/07/08 之类的假实例；
+          * station_classes：该站不该出现的类别直接丢（A 站假 can）；
+          * expected_z：|z - 台面+半高| > z_tol 的检测当离群点丢（B 站 ±30° 把蓝块误检成绿柱 z=0.45）；
+          * 已经 in_gripper/in_basket/on_tray/lost 的类：直接忽略（防止把筐里/夹爪里的同一物体当新目标）；
+          * 位置：EMA（x,y = 平滑值，用于"知道东西在哪"）+ last_x/last_y（最近一帧观测，
+            任务层做视觉伺服/抓取对中时用，避免 EMA 把多视角噪声混进来）。"""
         pose = self._current_pose()
         if pose is None:
             return
@@ -126,25 +162,31 @@ class WorldModel(Node):
             xm = px + ca * c.x - sa * c.y
             ym = py + sa * c.x + ca * c.y
             station = 'a' if xm < self.split_x else 'b'
-            # 每个工位每类只有一个物体：该类已经"在夹爪/已放下/已丢失"时，后续检测不再建新实例
-            if self._find(cls, station, states=HANDLED_STATES) is not None:
+            allowed = self.station_classes.get(station)
+            if allowed is not None and cls not in allowed:
+                continue
+            ez = self.expected_z.get(station, {}).get(cls)
+            if ez is not None and abs(float(c.z) - float(ez)) > self.z_tol:
                 continue
             now = time.time()
-            cand = None
-            best = 1e9
-            for o in self.objects:
-                if o['class'] != cls or o['station'] != station:
-                    continue
-                if o['state'] not in ('tentative', 'on_surface'):
-                    continue
-                d = math.hypot(o['x'] - xm, o['y'] - ym)
-                if d < best:
-                    best, cand = d, o
             size = [float(det.bbox.size.x), float(det.bbox.size.y), float(det.bbox.size.z)]
-            if cand is not None and best <= self.match_dist:
+            cand = None
+            for o in self.objects:
+                if o['class'] == cls and o['station'] == station:
+                    cand = o
+                    break
+            if cand is not None:
+                if cand['state'] in HANDLED_STATES:
+                    continue
+                d = math.hypot(cand['x'] - xm, cand['y'] - ym)
+                if d > self.track_gate:
+                    # 离已有实例太远（>0.35 m）→ 更像误检，整帧忽略，不污染 EMA
+                    continue
                 a = self.ema_alpha
                 cand['x'] = (1.0 - a) * cand['x'] + a * xm
                 cand['y'] = (1.0 - a) * cand['y'] + a * ym
+                cand['last_x'] = float(xm)
+                cand['last_y'] = float(ym)
                 cand['z'] = float(c.z)
                 cand['size'] = size
                 cand['score'] = max(cand['score'], score)
@@ -160,7 +202,8 @@ class WorldModel(Node):
                 obj = {
                     'id': 'obj_%02d' % self._next_id, 'class': cls, 'station': station,
                     'state': 'on_surface' if self.confirm_hits <= 1 else 'tentative',
-                    'x': float(xm), 'y': float(ym), 'z': float(c.z), 'size': size,
+                    'x': float(xm), 'y': float(ym), 'last_x': float(xm), 'last_y': float(ym),
+                    'z': float(c.z), 'size': size,
                     'score': float(score), 'hits': 1, 'last_seen': now, 'created': now,
                 }
                 self.objects.append(obj)
@@ -221,6 +264,7 @@ class WorldModel(Node):
                 o['state'] = 'in_basket' if ev.get('container') == 'basket' else 'on_tray'
                 o['x'] = float(ev.get('x', o['x']))
                 o['y'] = float(ev.get('y', o['y']))
+                o['last_x'], o['last_y'] = o['x'], o['y']
                 o['z'] = float(ev.get('z', o['z']))
                 o['last_seen'] = time.time()
                 self.get_logger().info('EVENT placed %s (%s) -> %s at (%.3f, %.3f)' %
@@ -248,6 +292,8 @@ class WorldModel(Node):
             'objects': [{
                 'id': o['id'], 'class': o['class'], 'station': o['station'], 'state': o['state'],
                 'x': round(float(o['x']), 4), 'y': round(float(o['y']), 4), 'z': round(float(o['z']), 4),
+                'last_x': round(float(o.get('last_x', o['x'])), 4),
+                'last_y': round(float(o.get('last_y', o['y'])), 4),
                 'size': [round(float(v), 4) for v in o['size']],
                 'score': round(float(o['score']), 3), 'hits': int(o['hits']),
                 'last_seen': round(float(o['last_seen']), 2),
