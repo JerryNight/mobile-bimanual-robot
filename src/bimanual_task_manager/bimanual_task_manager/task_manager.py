@@ -18,15 +18,22 @@
   python3 -m bimanual_task_manager.task_manager      # 或 ros2 run bimanual_task_manager task_manager
 """
 
+import json
 import math
+import os
+import re
+import shutil
+import subprocess
 import time
 
 import numpy as np
 import rclpy
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import PoseStamped, Twist
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
 from rclpy.duration import Duration
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 from vision_msgs.msg import Detection3DArray
 
@@ -79,6 +86,15 @@ TRAY_GRID = [(ox, oy) for ox in (-0.06, -0.03, 0.0, 0.03, 0.06)
 TRAY_SLOT_MIN_SEP = 0.065
 TRAY_RELEASE_GAP = 0.020    # 松爪时物体底面高于盘面 2 cm
 BASKET_FLOOR_Z = 0.602      # 收纳筐内底板上表面（basket_bottom 0.597 + 0.005）
+BASE_LINK_Z = 0.22          # base_link 离地高度（chassis base_height）：世界 z = base 系 z + 0.22
+
+# ---- 第 30 课：抓/放成功校验（仿真专用 Gazebo 真值；真机没有 gz CLI 时自动跳过）----
+GZ_MODEL_NAMES = {
+    'a': {'red_cube': 'living_red_cube', 'blue_cube': 'living_blue_cube',
+          'green_cylinder': 'living_green_cylinder'},
+    'b': {'can': 'kitchen_can', 'green_cylinder': 'kitchen_green_cylinder',
+          'blue_cube': 'kitchen_blue_cube'},
+}
 
 
 def world_to_base(pose, wx, wy, wz=0.0):
@@ -184,8 +200,22 @@ class TaskManager(MoveItTask):
         self.shift_count = 0       # 为够到放置点而微调底盘的次数
         self.detections = None
         self.detections_time = 0.0
+        self.wm_objects = []       # 语义世界模型快照（/world_model/objects）
+        self.wm_stamp = 0.0
+        self.wm_query_ok = False
+        self._yaw_off = 0.0        # 扫视时相对 pose_map 的偏航偏移（供世界模型换算用）
         self.create_subscription(Detection3DArray, '/detections',
                                  self.on_detections, 10)
+        # 第 30 课：世界模型接口（发布 pose_map / 事件；订阅实例表）
+        self.wm_event_pub = self.create_publisher(String, '/world_model/events', 10)
+        self.pose_pub = self.create_publisher(PoseStamped, '/world_model/robot_pose', 10)
+        latched = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
+                             reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(String, '/world_model/objects', self.on_world_objects, latched)
+        self._publish_robot_pose()
+        # 1 Hz 心跳：世界模型"用过期的位姿就退回 TF(AMCL)"会把 map 坐标带偏，所以周期性地重发 pose_map
+        self.create_timer(1.0, self._publish_robot_pose)
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -310,6 +340,154 @@ class TaskManager(MoveItTask):
     def on_detections(self, msg):
         self.detections = msg
         self.detections_time = time.time()
+
+    # ------------------------- 第 30 课：世界模型接口 -------------------------
+    def on_world_objects(self, msg):
+        try:
+            payload = json.loads(msg.data)
+        except Exception:
+            return
+        self.wm_objects = payload.get('objects', [])
+        self.wm_stamp = time.time()
+        self.wm_query_ok = True
+
+    def world_model_alive(self):
+        return bool(self.wm_query_ok) and (time.time() - self.wm_stamp) < 5.0
+
+    def _publish_robot_pose(self, yaw_offset=None):
+        """把 pose_map（map 系）发给世界模型：它用这个位姿把 base_link 的检测变换到 map。
+
+        扫视时底盘在转，_rotate_base_uninstrumented 会边转边把 (pose_map.yaw + self._yaw_off)
+        发出去，检测才不会被贴到错误的 map 位置。yaw_offset=None 时用 self._yaw_off。"""
+        if not hasattr(self, 'pose_pub'):
+            return
+        if yaw_offset is None:
+            yaw_offset = getattr(self, '_yaw_off', 0.0)
+        msg = PoseStamped()
+        msg.header.frame_id = 'map'
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.pose.position.x = float(self.pose_map[0])
+        msg.pose.position.y = float(self.pose_map[1])
+        msg.pose.position.z = 0.0
+        yaw = float(self.pose_map[2]) + float(yaw_offset)
+        msg.pose.orientation.z = math.sin(yaw / 2.0)
+        msg.pose.orientation.w = math.cos(yaw / 2.0)
+        self.pose_pub.publish(msg)
+
+    def publish_wm_event(self, etype, **fields):
+        payload = {'type': etype}
+        payload.update(fields)
+        if hasattr(self, 'wm_event_pub'):
+            self.wm_event_pub.publish(String(data=json.dumps(payload, ensure_ascii=False)))
+
+    def pick_from_world(self):
+        """①+② 的核心：向世界模型要"本站还有哪些 on_surface 物体"，转 base 系后选一个可抓的。"""
+        if not self.world_model_alive():
+            return None
+        place = 'basket' if self.station == 'a' else 'tray'
+        cands = []
+        for o in self.wm_objects:
+            if o.get('station') != self.station or o.get('state') != 'on_surface':
+                continue
+            cls = str(o.get('class', ''))
+            if cls not in STATION_CLASSES.get(self.station, set()):
+                continue
+            if cls == self.holding_name:
+                continue
+            lx, ly = world_to_base(self.pose_map, float(o['x']), float(o['y']))[:2]
+            ez = expected_center_z(self.station, cls)
+            if ez is None:
+                ez = float(o.get('z', 0.6))
+            center = np.array([lx, ly, ez])
+            if any(np.hypot(center[0] - bx, center[1] - by) < 0.05 for bx, by in self.bad_targets):
+                continue
+            size = np.array(NOMINAL_SIZES.get(cls, o.get('size', [0.05, 0.05, 0.05])))
+            item = (cls, float(o.get('score', 0.9)), center, size)
+            side = self.pick_arm_for(center, place)
+            if side is None:
+                continue
+            d = float(np.linalg.norm(center - SHOULDER[side]))
+            cands.append((d, side, item))
+        if not cands:
+            return None
+        cands.sort(key=lambda c: c[0])
+        _, side, item = cands[0]
+        return (side, item)
+
+    def acquire_target(self):
+        """LOOK 状态用：先问世界模型；没有再看一眼/扫一圈（扫视的检测同样喂给世界模型）。
+
+        世界模型节点没起时自动退回实时检测（与旧行为一致）。"""
+        tgt = self.pick_from_world()
+        if tgt is not None:
+            print('  world_model 选目标: %s [%s] center=%s' %
+                  (tgt[1][0], tgt[0], np.round(tgt[1][2], 3)))
+            return tgt
+        live = self.look_around(self.look_timeout)
+        self.spin_for(0.6)             # 等世界模型收完扫视最后几帧
+        tgt = self.pick_from_world()
+        if tgt is not None:
+            print('  world_model 选目标(扫视后): %s [%s] center=%s' %
+                  (tgt[1][0], tgt[0], np.round(tgt[1][2], 3)))
+            return tgt
+        if live is not None:
+            return live
+        return None
+
+    # ------------------------- 第 30 课：抓/放成功校验 -------------------------
+    def _gz_truth(self, name):
+        """读 Gazebo 真值（仿真专用）：返回 (x, y, z) 或 None。"""
+        gz_name = GZ_MODEL_NAMES.get(self.station, {}).get(name)
+        if gz_name is None or shutil.which('gz') is None:
+            return None
+        if not os.environ.get('GZ_PARTITION'):
+            return None        # 没有 partition 时 gz model -p 会去连默认 partition（超时/空）
+        try:
+            out = subprocess.run(['gz', 'model', '-m', gz_name, '-p'],
+                                 capture_output=True, text=True, timeout=5.0)
+        except Exception:
+            return None
+        if out.returncode != 0:
+            return None
+        m = re.search(r'Pose \[ XYZ \(m\) \] \[ RPY \(rad\) \]:\s*'
+                      r'\[\s*(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)\s+(-?[\d.eE+-]+)\s*\]',
+                      out.stdout)
+        if not m:
+            return None
+        return (float(m.group(1)), float(m.group(2)), float(m.group(3)))
+
+    def verify_grasp(self, name, size, lift_dz):
+        """① 抓取校验：抬升后用真值确认物体真的离开了台面。无真值（真机）→ 视为通过。"""
+        z0 = STATION_SURFACE_Z.get(self.station, 0.0) + BASE_LINK_Z
+        pose = self._gz_truth(name)
+        if pose is None:
+            print('  [verify] 无 Gazebo 真值 → 抓取校验跳过（视为通过）')
+            return True
+        z_min = z0 + size[2] / 2.0 + max(0.03, 0.5 * lift_dz)
+        ok = pose[2] > z_min
+        print('  [verify] grasp %s: gz z=%.3f > %.3f (台面 %.3f, lift_dz=%.2f) -> %s' %
+              (name, pose[2], z_min, z0, lift_dz, 'OK' if ok else 'FAILED'))
+        self._emit_event('VERIFY', 'GRASP_VERIFY', 'SUCCESS' if ok else 'FAILED',
+                         {'class': name, 'z': round(pose[2], 4), 'z_min': round(z_min, 4)})
+        return ok
+
+    def verify_place(self, name, drop, rest_z, place):
+        """① 放置校验：松爪后确认物体落在落点附近（水平 <=0.10 m，高度接近落稳高度）。"""
+        wx, wy = base_to_world(self.pose_map, drop[0], drop[1])[:2]
+        pose = self._gz_truth(name)
+        if pose is None:
+            print('  [verify] 无 Gazebo 真值 → 放置校验跳过（视为通过）')
+            return True
+        dxy = math.hypot(pose[0] - wx, pose[1] - wy)
+        dz = abs(pose[2] - (rest_z + BASE_LINK_Z))
+        ok = (dxy <= 0.10) and (dz <= 0.06)
+        print('  [verify] place %s: gz=(%.3f, %.3f, %.3f) 目标=(%.3f, %.3f, %.3f) '
+              'dxy=%.3f dz=%.3f -> %s' %
+              (name, pose[0], pose[1], pose[2], wx, wy, rest_z + BASE_LINK_Z,
+               dxy, dz, 'OK' if ok else 'FAILED'))
+        self._emit_event('VERIFY', 'PLACE_VERIFY', 'SUCCESS' if ok else 'FAILED',
+                         {'class': name, 'dxy': round(dxy, 4), 'dz': round(dz, 4)})
+        return ok
 
     def detection_list(self):
         """把 /detections 摊平成 [(name, score, center, size), ...]。"""
@@ -445,7 +623,11 @@ class TaskManager(MoveItTask):
         return None
 
     def _rotate_base_uninstrumented(self, delta_yaw, timeout=20.0):
-        """原地转 delta_yaw 弧度（用 odom 的 yaw 闭环）。只用于"没看到目标时扫一眼"。"""
+        """原地转 delta_yaw 弧度（用 odom 的 yaw 闭环）。只用于"没看到目标时扫一眼"。
+
+        转动过程中每 0.05 s 把当前实际偏航（pose_map.yaw + _yaw_off + 本段已转角度）
+        发给世界模型，避免"转动的这 1~2 秒里检测被贴到旧朝向的 map 位置"，在实例表里
+        造出假重复目标。"""
         start_odom = self.odom_pose()
         if start_odom is None:
             return False
@@ -455,6 +637,7 @@ class TaskManager(MoveItTask):
             pose = self.odom_pose()
             if pose is None:
                 break
+            self._publish_robot_pose(yaw_offset=self._yaw_off + wrap_angle(pose[2] - start_odom[2]))
             err = wrap_angle(target_yaw - pose[2])
             if abs(err) < 0.02:
                 break
@@ -464,6 +647,10 @@ class TaskManager(MoveItTask):
             self.spin_for(0.05)
         self.cmd_pub.publish(Twist())
         self.spin_for(0.4)
+        end = self.odom_pose()
+        if end is not None:
+            self._yaw_off = wrap_angle(self._yaw_off + wrap_angle(end[2] - start_odom[2]))
+        self._publish_robot_pose()
         return True
 
     def _micro_shift_base_uninstrumented(self, dx, speed=0.05, timeout=10.0, budget=True):
@@ -499,9 +686,14 @@ class TaskManager(MoveItTask):
         if end is None:
             return None
         moved = sgn * math.hypot(end[0] - start[0], end[1] - start[1])
-        cm, sm = math.cos(old_map[2]), math.sin(old_map[2])
-        self.pose_map = (old_map[0] + cm * (end[0] - start[0]) - sm * (end[1] - start[1]),
-                         old_map[1] + sm * (end[0] - start[0]) + cm * (end[1] - start[1]),
+        # odom 位移 -> 世界位移：odom 的 x 轴 = 出生时的车头方向（spawn yaw），
+        # 不是当前车头方向！之前误用 old_map.yaw（当前朝向）转 odom 增量：
+        # 在工位 A（yaw=π=spawn yaw）恰好正确，在工位 B 就会把"前进 5 cm"记成"后退 4.4 cm"
+        # （pose_map.x 3.187→3.144，方向反了 → 托盘候选全被推到可达范围之外）。
+        c0, s0 = math.cos(self.spawn_pose[2]), math.sin(self.spawn_pose[2])
+        ddx, ddy = end[0] - start[0], end[1] - start[1]
+        self.pose_map = (old_map[0] + c0 * ddx - s0 * ddy,
+                         old_map[1] + s0 * ddx + c0 * ddy,
                          old_map[2])
         if budget:
             self.shift_count += 1
@@ -547,6 +739,7 @@ class TaskManager(MoveItTask):
 
         offsets = (0.26, 0.52, 0.0, -0.26, -0.52, 0.0) if full_sweep else (0.26, -0.26, 0.0)
         cur = 0.0
+        self._yaw_off = 0.0
         yaw_ref = None
         p0 = self.odom_pose()
         if p0 is not None:
@@ -563,6 +756,7 @@ class TaskManager(MoveItTask):
             # 六次累积下来能把地标坐标转偏 4~5 cm（实测过），Kabsch 的 x 会差 0.3 m。
             pn = self.odom_pose()
             cur_eff = wrap_angle(pn[2] - yaw_ref) if (pn is not None and yaw_ref is not None) else cur
+            self._publish_robot_pose()   # 世界模型按实际偏航（_yaw_off，由 rotate_base 维护）变换检测
             self.detections = None           # 丢掉转动前的旧检测
             items = []
             t_end = time.time() + 2.5
@@ -606,6 +800,8 @@ class TaskManager(MoveItTask):
         cur_end = wrap_angle(pend[2] - yaw_ref) if (pend is not None and yaw_ref is not None) else cur
         if abs(cur_end) > 1e-6:
             self.rotate_base(-cur_end)
+        self._yaw_off = 0.0
+        self._publish_robot_pose()
         if backed > 0.005:
             moved = self.micro_shift_base(backed, budget=False)
             print('  扫完开回工作位 (目标 %.2f m，实际 %+.2f)' %
@@ -659,6 +855,7 @@ class TaskManager(MoveItTask):
         for obj_id, (wx, wy, z_base, size) in moved.items():
             local = world_to_base(self.pose_map, wx, wy, z_base)
             self.add_world_box(obj_id, [float(local[0]), float(local[1]), float(z_base)], size)
+        self._publish_robot_pose()
 
     def map_pose(self):
         """从 TF 读 AMCL 给的 map->base_footprint 位姿 (x, y, yaw)。"""
@@ -870,15 +1067,7 @@ class TaskManager(MoveItTask):
         self.spin_for(0.3)
         return False
 
-    def navigate_to_map(self, x, y, yaw, timeout=240.0):
-        """调 Nav2 的 /navigate_to_pose，目标点给在 map 坐标系里。
-
-        地图是 tools/make_home_map.py 按世界坐标画的 -> map 坐标系就是仿真世界坐标系，
-        工位 B 的坐标直接写 (3.25, -1.35, 0) 就行。
-        """
-        if not self.nav_client.wait_for_server(timeout_sec=60.0):
-            print('  ! navigate_to_pose 服务端不在（Nav2 起了吗？）')
-            return False
+    def _navigate_once(self, x, y, yaw, timeout):
         goal = NavigateToPose.Goal()
         goal.pose.header.frame_id = 'map'
         goal.pose.header.stamp = self.get_clock().now().to_msg()
@@ -902,6 +1091,29 @@ class TaskManager(MoveItTask):
         status = result_future.result().status
         print('  navigate_to_pose 结束: status=%d (4=成功)' % status)
         return status == 4
+
+    def navigate_to_map(self, x, y, yaw, timeout=240.0, retries=1, retry_backup=0.0):
+        """调 Nav2 的 /navigate_to_pose（map 系）。失败自动重规划：可选先倒退 retry_backup 再重发目标。
+
+        Nav2 自己的行为树里已有 clear costmap / spin / backup / replan；这里再加一层
+        任务级重试（重新发同一个目标），把偶发的失败兜住。"""
+        if not self.nav_client.wait_for_server(timeout_sec=60.0):
+            print('  ! navigate_to_pose 服务端不在（Nav2 起了吗？）')
+            return False
+        attempts = 1 + max(0, int(retries))
+        for attempt in range(attempts):
+            if attempt > 0:
+                print('  ! 导航失败 → 第 %d/%d 次重试（%s）' %
+                      (attempt, attempts - 1,
+                       '先倒退 %.2f m 再重发目标' % retry_backup if retry_backup > 0 else '重新发目标'))
+                self._emit_event('NAV', 'NAV_RETRY', 'FAILED',
+                                 {'x': float(x), 'y': float(y), 'attempt': attempt})
+                if retry_backup > 0:
+                    self.back_up(retry_backup)
+                self.spin_for(1.0)
+            if self._navigate_once(x, y, yaw, timeout):
+                return True
+        return False
 
     def back_up(self, distance=0.30, timeout=20.0):
         """先直着倒退一段。
@@ -1011,7 +1223,7 @@ class TaskManager(MoveItTask):
             lx, ly = world_to_base(self.pose_map, wx, wy)[:2]
             drop = np.array([lx, ly, drop_z])
             d = float(np.linalg.norm(drop - SHOULDER[side]))
-            if d > REACH + 0.02:
+            if d > REACH + 0.03:
                 continue
             cand.append((d, lx, ly, wx, wy))
         cand.sort(key=lambda c: c[0])
@@ -1052,49 +1264,77 @@ class TaskManager(MoveItTask):
             print('  ! 当前站位找不到可放置的落点 → 先拉黑这个目标')
             return False
 
-        # ---- 1) 抓取链 IK：pregrasp -> grasp -> lift ----
+        # ---- 1) 抓取链 IK + 对中搜索 ----
         # 检测中心的 z 有几 mm 噪声（曾经 0.628 vs 桌面理论 0.633 → 抓取后附着盒子的底面
         # 比桌面还低 5 mm → 状态一 attach 就"碰撞"，LIFT 笛卡尔 fraction=0，手臂卡在桌上）。
         # 物体立在台面上，中心高度 = 台面 + 半高 是已知的，直接用它。
         ez = expected_center_z(self.station, name)
         if ez is not None:
             center = np.array([center[0], center[1], ez])
-        bottom = center[2] - size[2] / 2.0
-        grasp_z = bottom + OBJ_BOTTOM_BELOW_TCP
-        pre = np.array([center[0], center[1], grasp_z + 0.12])
-        grasp = np.array([center[0], center[1], grasp_z])
-        seed = np.array(SEED[side])
 
-        def solve(point, label):
-            nonlocal seed
-            q = self.ik_tcp(side, point, quat, seed=seed, fingers=GRIP_OPEN)
-            if q is None:
-                print('  ! IK failed: %s' % label)
+        def ik_chain(cx, cy):
+            """对给定 xy 解 pregrasp/grasp/lift 的 IK。返回 dict 或 None。"""
+            gz = (center[2] - size[2] / 2.0) + OBJ_BOTTOM_BELOW_TCP
+            p_pre = np.array([cx, cy, gz + 0.12])
+            p_grasp = np.array([cx, cy, gz])
+            sd0 = np.array(SEED[side])
+            q1 = self.ik_tcp(side, p_pre, quat, seed=sd0, fingers=GRIP_OPEN)
+            if q1 is None:
                 return None
-            seed = q
-            return q
-
-        q_pre = solve(pre, 'pregrasp')
-        q_grasp = solve(grasp, 'grasp') if q_pre is not None else None
-        q_lift = None
-        lift = None
-        if q_grasp is not None:
+            q2 = self.ik_tcp(side, p_grasp, quat, seed=q1, fingers=GRIP_OPEN)
+            if q2 is None:
+                return None
+            q3 = None
+            p_lift = None
+            dz_used = None
             for dz in (0.15, 0.10, 0.08, 0.06):
-                lt = np.array([center[0], center[1], grasp_z + dz])
-                q = self.ik_tcp(side, lt, quat, seed=q_grasp, fingers=GRIP_OPEN)
+                lt = np.array([cx, cy, gz + dz])
+                q = self.ik_tcp(side, lt, quat, seed=q2, fingers=GRIP_OPEN)
                 if q is None:
-                    q = self.ik_tcp(side, lt, quat, seed=np.array(SEED[side]), fingers=GRIP_OPEN)
+                    q = self.ik_tcp(side, lt, quat, seed=sd0, fingers=GRIP_OPEN)
                 if q is not None:
-                    q_lift = q
-                    lift = lt
-                    print('  lift 高度: +%.2f m' % dz)
+                    q3, p_lift, dz_used = q, lt, dz
                     break
-        if q_pre is None or q_grasp is None or q_lift is None:
-            if q_lift is None and q_grasp is not None:
-                print('  ! IK failed: lift')
+            if q3 is None:
+                return None
+            return dict(pre=p_pre, grasp=p_grasp, lift=p_lift, q_pre=q1, q_grasp=q2,
+                        q_lift=q3, lift_dz=dz_used, cxy=(cx, cy))
+
+        # 对中搜索：手指张开 ±5.4 cm，对中偏 >1.6 cm 时下降会擦到物体 → 把物体碰倒/碰走
+        # （B 站实测：WM 位置偏 2.7 cm，关碰撞硬降把罐子碰下台面）。
+        # 判据：张开手指的 grasp 位姿 state_valid（含 PlanningScene 里的物体盒）——偏了手指
+        # 就会和物体盒相交；偏了就在 ±1.5/±2.5 cm 里找个能"无碰撞抓住"的偏移。
+        offsets = [(0.0, 0.0), (0.015, 0.0), (-0.015, 0.0), (0.0, 0.015), (0.0, -0.015),
+                   (0.025, 0.0), (-0.025, 0.0), (0.0, 0.025), (0.0, -0.025)]
+        geo = None
+        for k, (ox, oy) in enumerate(offsets):
+            cand = ik_chain(center[0] + ox, center[1] + oy)
+            if cand is None:
+                if k == 0:
+                    print('  ! IK failed: pregrasp/grasp/lift')
+                continue
+            ok_valid, contacts = self.state_valid(side, cand['q_grasp'], fingers=GRIP_OPEN)
+            if ok_valid:
+                geo = cand
+                if k > 0:
+                    print('  GRASP 对中: 原估计偏了 → 偏移 (%+.3f, %+.3f) m 后无碰撞（contacts=%s）' %
+                          (ox, oy, contacts[:1]))
+                break
+            if k == 0:
+                print('  GRASP 对中: 原估计 state_valid=False %s → 试 ±1.5/±2.5 cm' % (contacts[:1],))
+        if geo is None:
+            geo = ik_chain(center[0], center[1])
+            if geo is not None:
+                print('  GRASP 对中: 没有完全无碰撞的偏移 → 沿用原估计点（下降再允许关碰撞）')
+        if geo is None:
             self.bad_targets.append((float(center[0]), float(center[1])))
             print('  → 这个目标先拉黑，下一轮 LOOK 跳过它')
             return False
+        center = np.array([geo['cxy'][0], geo['cxy'][1], center[2]])
+        pre, grasp, lift = geo['pre'], geo['grasp'], geo['lift']
+        q_pre, q_grasp, q_lift = geo['q_pre'], geo['q_grasp'], geo['q_lift']
+        lift_dz = float(geo['lift_dz'])
+        print('  lift 高度: +%.2f m' % lift_dz)
 
         # ---- 2) 抓 ----
         print('  STEP OPEN')
@@ -1132,6 +1372,23 @@ class TaskManager(MoveItTask):
         if traj is None or not self.exec_arm(side, traj):
             print('  ! LIFT 失败（仍抓着物体）')
             return False
+
+        # ---- 2.5) 抓取校验（第 30 课）：抬升后确认物体真的被夹起来了 ----
+        if not self.verify_grasp(name, size, lift_dz):
+            print('  ! 抓取校验失败：物体没被夹起来 → 张爪、解除附着、回 READY，记 pick_failed')
+            self.grip(side, GRIP_OPEN, 1.0)
+            self.detach_object(side, name)
+            self.holding = False
+            self.holding_name = None
+            self.add_world_box(name, [float(center[0]), float(center[1]), float(center[2])],
+                               NOMINAL_SIZES.get(name, tuple(size)))
+            self.publish_wm_event('pick_failed', **{'class': name, 'station': self.station})
+            traj = self.plan_joint_goal(side, np.array(SEED[side]))
+            if traj is not None:
+                self.exec_arm(side, traj)
+            self.bad_targets.append((float(center[0]), float(center[1])))
+            return False
+        self.publish_wm_event('picked', **{'class': name, 'station': self.station})
 
         # ---- 3) 搬 + 放：依次尝试候选落点（OMPL 到 above + 直线下降到 drop）----
         placed = False
@@ -1213,12 +1470,22 @@ class TaskManager(MoveItTask):
         self.add_world_box(name, [float(drop[0]), float(drop[1]), float(rest_z)], obj_size)
         self.holding = False
         self.holding_name = None
-        if place == 'basket':
-            self.basket_used.append(tuple(chosen['slot']))
-            self.place_count += 1
+        self.spin_for(0.5)             # 等物体落稳（松爪时还悬空 2~4 cm）
+        place_ok = self.verify_place(name, drop, rest_z, place)
+        if place_ok:
+            self.publish_wm_event('placed', **{'class': name, 'station': self.station,
+                                               'container': place,
+                                               'x': float(wx), 'y': float(wy),
+                                               'z': float(rest_z + BASE_LINK_Z)})
+            if place == 'basket':
+                self.basket_used.append(tuple(chosen['slot']))
+                self.place_count += 1
+            else:
+                self.tray_used.append(tuple(chosen['world_xy']))
+                self.tray_count += 1
         else:
-            self.tray_used.append(tuple(chosen['world_xy']))
-            self.tray_count += 1
+            print('  ! 放置校验失败（物体没落到落点）→ 世界模型记为 lost，不计入落点')
+            self.publish_wm_event('place_failed', **{'class': name, 'station': self.station})
 
         print('  STEP RETREAT (Cartesian up)')
         traj, frac, _code = self.plan_cartesian(side, [(chosen['above'], quat)], max_step=0.01)
@@ -1229,6 +1496,8 @@ class TaskManager(MoveItTask):
             if traj is not None:
                 self.exec_arm(side, traj)
 
+        if not place_ok:
+            return False
         # 抓完一个**不回家**：停在筐/托盘上方待命，A_LOOK 接着看下一个
         return self.park_arm()
 
@@ -1310,10 +1579,11 @@ class TaskManager(MoveItTask):
             if state == State.IDLE:
                 self.wait_ready(timeout=90.0)
                 self.set_station_scene('a')
+                self.publish_wm_event('station', station='a')
                 machine.advance('ok')
 
             elif state == State.A_LOOK:
-                current_target = self.look_around(self.look_timeout)
+                current_target = self.acquire_target()
                 if current_target is None:
                     if machine.picked['a'] > 0:
                         print('  ! 工位 A 没有更多目标了（已抓 %d 个）' % machine.picked['a'])
@@ -1355,9 +1625,9 @@ class TaskManager(MoveItTask):
                 sx, sy, syaw = bx - 0.45, by, byaw
                 print('  预停靠点 (%.2f, %.2f, yaw %.2f) → 再直线靠到 (%.2f, %.2f)' %
                       (sx, sy, syaw, bx, by))
-                ok = self.navigate_to_map(sx, sy, syaw)
+                ok = self.navigate_to_map(sx, sy, syaw, retries=1, retry_backup=0.20)
                 if ok:
-                    ok = self.navigate_to_map(bx, by, byaw)
+                    ok = self.navigate_to_map(bx, by, byaw, retries=1)
                 if ok:
                     self.station = 'b'
                     self.shift_count = 0
@@ -1365,10 +1635,14 @@ class TaskManager(MoveItTask):
                     print('  到站 AMCL 位姿 = (%.3f, %.3f, %.3f rad)' % amcl)
                     self.pose_map = self.refine_pose('b', amcl)
                     self.set_station_scene('b')
+                    # 到达后清掉世界模型里工位 B 的旧实例（导航途中远距离的检测位置不可靠），
+                    # 让接下来的扫视从干净的初始状态重新建 B 的实例表
+                    self.publish_wm_event('reset_station', station='b')
+                    self.publish_wm_event('station', station='b')
                 machine.advance('ok' if ok else 'fail', 'navigate')
 
             elif state == State.B_LOOK:
-                current_target = self.look_around(self.look_timeout)
+                current_target = self.acquire_target()
                 if current_target is None:
                     if machine.picked['b'] > 0:
                         print('  ! 工位 B 没有更多目标了（已抓 %d 个）' % machine.picked['b'])
